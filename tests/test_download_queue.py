@@ -15,10 +15,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from test_features import DATA, save_checkpoint, restore_checkpoint
 from test_thumbnails import image_bytes
 import youtube_downloader_gui as m
-from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, Qt, QTimer, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtWidgets import QMessageBox, QPushButton
 from qt_window import application
 
 
@@ -380,7 +380,7 @@ class DownloadQueue(unittest.TestCase):
             self.assertFalse(check.isChecked())
             shutdown.assert_not_called()
 
-    def test_shutdown_is_requested_only_after_the_countdown_expires(self):
+    def test_shutdown_runs_after_a_final_failure_and_only_when_the_countdown_expires(self):
         check = self.a.shutdown_after_downloads_check
         check.setChecked(True)
         with patch.object(m, 'shutdown_windows') as shutdown:
@@ -388,11 +388,12 @@ class DownloadQueue(unittest.TestCase):
             self.finish('download_cancelled')
             self.assertIsNone(self.a._shutdown_dialog)
             self.start(SECOND)
-            self.finish('download_error')
-            self.assertIsNone(self.a._shutdown_dialog)
-            self.a.resume_download_button.click()
+            self.start(THIRD)
             self.finish()
+            self.assertIsNone(self.a._shutdown_dialog)
+            self.finish('download_error')
             dialog = self.a._shutdown_dialog
+            self.assertIsNotNone(dialog)
             shutdown.assert_not_called()
             dialog._deadline.setRemainingTime(0)
             dialog._refresh_countdown()
@@ -773,40 +774,73 @@ class DownloadQueue(unittest.TestCase):
         self.assertEqual(self.download.call_args.args[0].clip, (2.0, 6.0))
         self.errors.assert_not_called()
 
-    def test_failed_download_keeps_queue_and_resumes_exact_request(self):
+    def test_failed_download_releases_queue_and_can_resume_exact_request(self):
         self.start()
         first = self.download.call_args.args[0]
         self.start(SECOND, 'second')
         self.a.events.put(('download_progress', 42.5, '42 Mo / 100 Mo'))
         self.finish('download_error')
-        self.assertEqual(self.requested_urls(), [FIRST])
-        self.assertTrue(self.a.download_retry_pending)
-        self.assertIn(SECOND, self.a.queued_downloads)
-        self.assertFalse(self.a.resume_download_button.isHidden())
-        self.assertTrue(self.a.transfer_status_label.isHidden())
-        self.assertFalse(self.a.download_progress.isHidden())
-        self.assertEqual(self.a.download_progress.value(), 42)
+        self.assertEqual(self.requested_urls(), [FIRST, SECOND])
+        self.assertFalse(self.a.download_retry_pending)
+        self.assertIn('Test failure', self.a.download_failures[FIRST]['error'])
         # Another tab and different visible settings must not alter recovery.
         self.a._select_mode('audio')
-        self.a.resume_download_button.click()
+        self.a._show_queue_tab(FIRST)
+        self.assertFalse(self.a.retry_failed_download_button.isHidden())
+        self.a.retry_failed_download_button.click()
+        self.assertEqual(self.requested_urls(), [FIRST, SECOND])
+        self.assertIn(FIRST, self.a.queued_downloads)
+        self.finish()
         self.assertEqual(self.a.download_progress.value(), 42)
-        self.assertEqual(self.requested_urls(), [FIRST, FIRST])
+        self.assertEqual(self.requested_urls(), [FIRST, SECOND, FIRST])
         self.assertEqual(self.download.call_args.args[0], first)
         self.assertEqual(self.folder.call_count, 2)
-        self.errors.assert_called_once()
-        self.finish()
-        self.assertEqual(self.requested_urls(), [FIRST, FIRST, SECOND])
+        self.errors.assert_not_called()
 
-    def test_failed_download_can_be_skipped_without_losing_next_jobs(self):
+    def test_consecutive_failures_keep_the_queue_running_and_start_the_shutdown_countdown(self):
         self.start()
         self.start(SECOND, 'second')
         self.start(THIRD, 'third')
+        self.a.shutdown_after_downloads_check.setChecked(True)
         self.finish('download_error')
-        self.a.skip_download_button.click()
-        application().processEvents()
         self.assertEqual(self.requested_urls(), [FIRST, SECOND])
-        self.assertIn(THIRD, self.a.queued_downloads)
-        self.assertIn(FIRST, self.a._video_tab_urls())
+        self.assertIsNone(self.a._shutdown_dialog)
+        self.finish('download_error')
+        self.assertEqual(self.requested_urls(), [FIRST, SECOND, THIRD])
+        self.assertIsNone(self.a._shutdown_dialog)
+        self.finish('download_error')
+        self.assertIsNotNone(self.a._shutdown_dialog)
+        self.assertEqual(set(self.a.download_failures), {FIRST, SECOND, THIRD})
+        self.errors.assert_not_called()
+
+    def test_failure_checkpoint_keeps_the_request_out_of_the_waiting_queue(self):
+        self.start()
+        first = self.download.call_args.args[0]
+        self.finish('download_error')
+        with patch.object(self.a.preferences, 'setValue') as save, patch.object(self.a.preferences, 'sync'):
+            save_checkpoint(self.a, flush=True)
+        payload = save.call_args.args[1]
+        restored = m.YoutubeDownloaderApp()
+        try:
+            with patch.object(restored.preferences, 'value', return_value=payload):
+                restore_checkpoint(restored)
+            self.assertFalse(restored.download_retry_pending)
+            self.assertFalse(restored.queued_downloads)
+            with patch.object(restored.orchestrator, 'download', return_value=MagicMock()) as retry:
+                restored._retry_download(FIRST)
+            self.assertEqual(retry.call_args.args[0], first)
+        finally:
+            restored.dispose()
+
+    def test_worker_start_failure_does_not_drop_the_rest_of_the_queue(self):
+        self.start()
+        self.start(SECOND)
+        self.start(THIRD)
+        self.download.side_effect = [OSError('Cannot start worker'), MagicMock()]
+        self.finish()
+        self.assertEqual(self.requested_urls(), [FIRST, SECOND, THIRD])
+        self.assertEqual(self.a.active_queue_url, THIRD)
+        self.assertIn('Cannot start worker', self.a.download_failures[SECOND]['error'])
 
     def test_checkpoint_restores_interrupted_job_and_queue_without_media_urls(self):
         prepared_data = self.prepare(UNSCHEDULED)
@@ -895,9 +929,9 @@ class DownloadQueue(unittest.TestCase):
             self.a._poll_events()
         application().processEvents()
         self.errors.assert_not_called()
-        info.assert_called_once()
-        self.assertIn('Choisissez les flux', info.call_args.args[1])
-        self.assertNotIn('Traceback', info.call_args.args[1])
+        info.assert_not_called()
+        self.assertIn('choisissez à nouveau vos flux', self.a.download_failures[FIRST]['error'])
+        self.assertIsNone(self.a.download_failures[FIRST]['job'])
         self.assertEqual(self.requested_urls(), [FIRST, SECOND])
         self.assertEqual(self.a.active_queue_url, SECOND)
         self.assertEqual(self.a.url_var.get(), FIRST)
@@ -1035,7 +1069,7 @@ class DownloadQueue(unittest.TestCase):
     def test_verification_uses_active_request_while_other_tab_is_visible(self):
         self.start()
         first = self.a.last_download_request
-        self.start(SECOND, 'second')
+        self.prepare(SECOND)
         with patch.object(self.a, '_ask_download_verification', return_value=True), \
                 patch.object(m, 'VerificationBrowser') as browser, \
                 patch.object(m.threading, 'Thread') as thread:
@@ -1055,6 +1089,7 @@ class DownloadQueue(unittest.TestCase):
         self.assertEqual(resumed.folder, first[1])
         self.assertEqual(resumed.format_id, first[3])
         self.assertIs(resumed.session, sentinel.credentials)
+        self.start(SECOND, 'second')
         self.assertIn(SECOND, self.a.queued_downloads)
         self.assertFalse(self.a.download_verification_pending)
         self.finish()
@@ -1076,11 +1111,10 @@ class DownloadQueue(unittest.TestCase):
             application().processEvents()
         ask.assert_not_called()
         verify.assert_not_called()
-        self.errors.assert_called_once()
-        self.assertEqual(self.requested_urls(), [FIRST])
-        self.assertEqual(self.a.active_queue_url, FIRST)
-        self.assertTrue(self.a.download_retry_pending)
-        self.assertIn(SECOND, self.a.queued_downloads)
+        self.errors.assert_not_called()
+        self.assertEqual(self.requested_urls(), [FIRST, SECOND])
+        self.assertEqual(self.a.active_queue_url, SECOND)
+        self.assertIn(FIRST, self.a.download_failures)
         self.assertFalse(self.a.download_verification_pending)
 
     def test_download_rejected_after_verified_session_stays_resumable_without_verification_loop(self):
@@ -1089,18 +1123,35 @@ class DownloadQueue(unittest.TestCase):
     def test_download_rejected_after_attempted_verification_stays_resumable_without_verification_loop(self):
         self.assert_repeated_verification_preserves_request(credentials=False)
 
-    def test_declining_verification_keeps_resume_and_queue_available(self):
+    def test_verification_required_releases_queue_without_prompt(self):
         self.start()
         first = self.a.last_download_request
         self.start(SECOND, 'second')
-        with patch.object(self.a, '_ask_download_verification', return_value=False):
+        self.a.shutdown_after_downloads_check.setChecked(True)
+        with patch.object(self.a, '_ask_download_verification') as ask:
             self.a.events.put(('verification_required', None, 'not a bot', first))
             self.a._poll_events()
-        application().processEvents()
-        self.assertEqual(self.requested_urls(), [FIRST])
-        self.assertTrue(self.a.download_retry_pending)
-        self.assertIn(SECOND, self.a.queued_downloads)
+            application().processEvents()
+            self.assertEqual(self.requested_urls(), [FIRST, SECOND])
+            self.assertIsNone(self.a._shutdown_dialog)
+            self.a.events.put(('verification_required', None, 'not a bot', self.a.last_download_request))
+            self.a._poll_events()
+            application().processEvents()
+        ask.assert_not_called()
+        self.assertEqual(set(self.a.download_failures), {FIRST, SECOND})
+        self.assertIsNotNone(self.a._shutdown_dialog)
 
+    def test_analysis_verification_does_not_clear_the_running_download(self):
+        self.start()
+        self.start(SECOND)
+        worker = self.a.download_thread
+        self.a.active_analysis_key = (SECOND, self.a.access_var.get())
+        self.a.events.put(('verification_required', self.a.analysis_token, 'not a bot', None))
+        self.a._poll_events()
+        self.assertIs(self.a.download_thread, worker)
+        self.assertEqual(self.requested_urls(), [FIRST])
+        self.finish()
+        self.assertEqual(self.requested_urls(), [FIRST, SECOND])
     def test_active_clip_adjustment_does_not_change_other_tabs_excerpt(self):
         self.prepare(FIRST)
         self.a._toggle_advanced(True)
@@ -1136,7 +1187,7 @@ class DownloadQueue(unittest.TestCase):
         )
         media, retry = self.make_subtitles_pending()
         self.prepare(SECOND)
-        self.assertEqual(self.a.download_results, [str(media)])
+        self.assertEqual(self.a.download_results, [str(media.resolve())])
         self.assertEqual(self.a.download_result_folder, retry[1])
         self.assertTrue(self.a._transfer_busy())
         self.a._activate_next_queued_url()
@@ -1148,25 +1199,72 @@ class DownloadQueue(unittest.TestCase):
             self.a._ask_subtitle_retry('SRT test failure', None, ('en-orig',), ('fr',))
         self.assertIn('Anglais de la vidéo active', observed['detail'])
         self.assertIn('Français de la vidéo active', observed['detail'])
-        self.assertEqual(self.a.download_results, [str(media)])
+        self.assertEqual(self.a.download_results, [str(media.resolve())])
 
-    def test_declining_pending_subtitle_retry_releases_next_programmed_download(self):
+    def test_missing_subtitles_keep_media_and_release_the_queue_without_prompt(self):
         self.start()
         self.start(SECOND, 'second')
-        self.make_subtitles_pending()
-        self.a._activate_next_queued_url()
-        self.assertEqual(self.requested_urls(), [FIRST])
-        with patch.object(self.a, '_ask_subtitle_retry', return_value=False) as ask:
-            self.a._offer_failed_subtitle_retry()
+        self.a.shutdown_after_downloads_check.setChecked(True)
+        first = self.a.last_download_request
+        media = Path(first[1]) / 'First video.mkv'
+        media.write_bytes(b'media')
+        retry = (first[0], first[1], 'subtitles_retry', '', 'fr', None, first[6])
+        self.a.events.put(('subtitle_warning', 'SRT test failure', retry, ('en-orig',), ('fr',)))
+        self.a.events.put(('download_done', [str(media)], first[1]))
+        with patch.object(self.a, '_ask_subtitle_retry') as ask:
+            self.a._poll_events()
             application().processEvents()
             application().processEvents()
-        ask.assert_called_once()
+        ask.assert_not_called()
         self.assertEqual(self.requested_urls(), [FIRST, SECOND])
         self.assertFalse(self.a.subtitle_retry_pending)
+        self.assertTrue(self.a.completed_downloads[FIRST]['partial'])
+        self.assertEqual(self.a.completed_downloads[FIRST]['paths'], [str(media.resolve())])
+        second = self.a.last_download_request
+        subtitle = Path(second[1]) / 'Second video.en.srt'
+        subtitle.write_text('subtitle', encoding='utf-8')
+        retry = (second[0], second[1], 'subtitles_retry', '', 'fr', None, second[6])
+        self.a.events.put(('subtitle_retry_failed', 'SRT test failure', retry,
+                           [str(subtitle)], ('en',), ('fr',)))
+        with patch.object(self.a, '_ask_subtitle_retry') as ask:
+            self.a._poll_events()
+            application().processEvents()
+            application().processEvents()
+        ask.assert_not_called()
+        self.assertTrue(self.a.completed_downloads[SECOND]['partial'])
+        self.assertEqual(self.a.completed_downloads[SECOND]['paths'], [str(subtitle.resolve())])
+        self.assertIsNotNone(self.a._shutdown_dialog)
+
+    def test_subtitle_retry_dialog_times_out_and_releases_the_queue(self):
+        self.start()
+        media, _ = self.make_subtitles_pending()
+        exec_dialog = QMessageBox.exec
+
+        def expire_dialog(dialog):
+            timeout = dialog.findChild(QTimer)
+            self.assertTrue(timeout.isActive())
+            self.assertTrue(timeout.isSingleShot())
+            self.assertEqual(timeout.interval(), 60_000)
+            self.assertIn('60 s.', dialog.informativeText())
+            self.start(SECOND, 'second')
+            self.a.shutdown_after_downloads_check.setChecked(True)
+            self.assertEqual(self.requested_urls(), [FIRST])
+            timeout.start(1)
+            return exec_dialog(dialog)
+
+        with patch('qt_window.QMessageBox.exec', expire_dialog):
+            self.a._offer_failed_subtitle_retry()
+        application().processEvents()
+        self.assertEqual(self.requested_urls(), [FIRST, SECOND])
+        self.assertFalse(self.a.subtitle_retry_pending)
+        self.assertEqual(self.a.completed_downloads[FIRST]['paths'], [str(media.resolve())])
+        self.assertTrue(self.a.completed_downloads[FIRST]['partial'])
+        self.assertIsNone(self.a._shutdown_dialog)
+        self.finish()
+        self.assertIsNotNone(self.a._shutdown_dialog)
 
     def test_successful_subtitle_retry_keeps_media_then_releases_next_download(self):
         self.start()
-        self.start(SECOND, 'second')
         media, retry = self.make_subtitles_pending()
         with patch.object(self.a, '_ask_subtitle_retry', return_value=True):
             self.a._offer_failed_subtitle_retry()
@@ -1175,13 +1273,14 @@ class DownloadQueue(unittest.TestCase):
         self.assertEqual(request.mode, 'subtitles_retry')
         self.assertEqual(request.subtitle_languages, 'fr')
         self.assertEqual(request.folder, retry[1])
+        self.start(SECOND, 'second')
         self.a._activate_next_queued_url()
         self.assertEqual(self.requested_urls(), [FIRST, FIRST])
         subtitle = media.with_suffix('.fr.srt')
         subtitle.write_text('subtitle', encoding='utf-8')
         self.a.events.put(('subtitle_retry_done', [str(subtitle)], retry[1]))
         self.a._poll_events()
-        self.assertEqual(self.a.download_results, [str(media), str(subtitle)])
+        self.assertEqual(self.a.download_results, [str(media.resolve()), str(subtitle.resolve())])
         application().processEvents()
         application().processEvents()
         self.assertEqual(self.requested_urls(), [FIRST, FIRST, SECOND])

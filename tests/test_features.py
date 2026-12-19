@@ -827,9 +827,9 @@ class Features(unittest.TestCase):
             a._poll_events()
         prompt.assert_not_called()
         verify.assert_not_called()
-        error.assert_called_once()
-        self.assertIn('ne sera pas relancée en boucle',a.access_note_var.get())
-        self.assertIn('refuse encore',a.progress_text_var.get())
+        error.assert_not_called()
+        self.assertFalse(a.download_verification_pending)
+        self.assertEqual(a.progress_text_var.get(), 'Téléchargement échoué')
     def test_authored_subtitle_is_named_before_its_provenance(self):
         tracks=m.subtitle_choices({'subtitles':{'en':[{'url':'https://example.invalid/caption','name':'English'}]},
             'automatic_captions':{
@@ -871,6 +871,7 @@ class Features(unittest.TestCase):
         thread.return_value.start.assert_called_once()
 
     def test_corrected_subtitles_are_muxed_and_sidecars_removed(self):
+        self.a.ffmpeg = 'ffmpeg.exe'
         media=ROOT/'Mux subtitles.mkv';media.write_bytes(b'original')
         english=ROOT/'Mux subtitles.en-orig.srt'
         french=ROOT/'Mux subtitles.fr.srt'
@@ -1206,6 +1207,38 @@ class Features(unittest.TestCase):
         event=self.a.events.get_nowait()
         self.assertEqual(event[0],'subtitle_retry_done')
         self.assertEqual(event[1],[str(media)])
+
+    def test_subtitle_retry_skips_embedded_languages_and_isolates_new_srt_files(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            media = Path(folder) / 'Video.mkv'
+            english = Path(folder) / 'Video.en-orig.srt'
+            english.write_text('1\n00:00:00,000 --> 00:00:01,000\nEnglish\n', encoding='utf-8')
+            self.a.ffmpeg = str(PROJECT / '_dependencies' / 'ffmpeg.exe')
+            subprocess.run([self.a.ffmpeg, '-v', 'error', '-i', str(FIXTURES / 'video.mp4'),
+                            '-c', 'copy', str(media)], check=True, capture_output=True)
+            self.a._mux_subtitles_into_mkv(str(media), [str(english)])
+            unrelated = Path(folder) / 'Other video.fr.srt'
+            unrelated.write_text('unrelated subtitle')
+            self.a.download_results = [str(media)]
+
+            def download(url, output, languages, options, clip):
+                self.assertEqual(languages, 'fr')
+                self.assertEqual(clip, (2.5, 8.0))
+                self.assertNotEqual(Path(output), Path(folder))
+                subtitle = Path(output) / 'Video.fr.srt'
+                subtitle.write_text('1\n00:00:00,000 --> 00:00:01,000\nFrançais\n', encoding='utf-8')
+                return [str(subtitle)], ''
+
+            with patch.object(self.a, '_download_subtitle_files', side_effect=download) as subtitles:
+                self.a._download_subtitles_only(
+                    'https://youtu.be/test', folder, 'en-orig,fr', [], False, (2.5, 8.0), retry=True)
+            subtitles.assert_called_once()
+            self.assertEqual(unrelated.read_text(), 'unrelated subtitle')
+            self.assertEqual(self.a._existing_subtitle_codes(str(media)), {'en-orig', 'fr'})
+            events = []
+            while not self.a.events.empty():
+                events.append(self.a.events.get_nowait())
+            self.assertEqual(events[-1], ('subtitle_retry_done', [str(media)], folder))
 
     def test_partial_retry_popup_keeps_languages_from_previous_attempts(self):
         self.a.failed_subtitle_completed=('en',)

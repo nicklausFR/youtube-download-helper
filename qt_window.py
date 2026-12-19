@@ -19,11 +19,12 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QFrame, QLabe
     QSplitter)
 from download_rate import MAX_RATE_BPS, MIN_RATE_BPS, RATE_UNITS
 from qt_controls import Value, Choice, Progress, ArrowCombo, messagebox
-from qt_download_list import DownloadTable
+from qt_download_list import DownloadStatusBar, DownloadTable
 from youtube_access import is_youtube_url, youtube_video_id
 
 _application = None
 DOWNLOAD_VIDEO_ID_ROLE = Qt.ItemDataRole.UserRole + 1
+SUBTITLE_RETRY_DIALOG_TIMEOUT_MS = 60_000
 
 
 class RateSpinBox(QDoubleSpinBox):
@@ -322,6 +323,12 @@ def youtube_link_from_mime(mime):
         value = match.group(0).rstrip('.,;:!?)]}')
         if is_youtube_url(value):
             return value
+    for fmt in ('text/x-moz-url', 'application/x-qt-windows-mime;value="UniformResourceLocatorW"'):
+        if mime.hasFormat(fmt):
+            raw = bytes(mime.data(fmt)).decode('utf-16-le', errors='replace')
+            value = raw.partition('\n')[0].strip('\ufeff\0 \r\t')
+            if is_youtube_url(value):
+                return value
     return None
 
 
@@ -992,15 +999,26 @@ class DownloaderWindow(QMainWindow):
             button.setMinimumWidth(110)
 
     def _build_options_menu(self):
+        self.pin_button = ui(QPushButton(self), accessibleName='Garder au premier plan',
+                             toolTip='Garder au premier plan')
+        self.pin_button.setObjectName('pinButton')
+        self.pin_button.setFixedSize(36, 36)
+        self.pin_button.setIconSize(QSize(20, 20))
+        self.pin_button.setCheckable(True)
+        self.pin_button.toggled.connect(self._set_always_on_top)
         self.options_button = QPushButton(self)
         self.options_button.setObjectName('optionsButton')
         bind_text(self.options_button, 'setAccessibleName', 'Options')
-        bind_text(self.options_button, 'setToolTip', 'Thème, langue et dépendances')
+        bind_text(self.options_button, 'setToolTip', 'Options' if self.list_view else 'Thème, langue et dépendances')
         self.options_button.setFixedSize(36, 36)
         self.options_button.setIconSize(QSize(20, 20))
 
         self.options_menu = QMenu(self)
         self.options_button.clicked.connect(self._open_options_menu)
+        if self.list_view:
+            add_translated(self.options_menu, 'addAction', 'Réglages par défaut…',
+                           lambda: self.download_table.open_defaults())
+            self.options_menu.addSeparator()
         themes = add_translated(self.options_menu, 'addMenu', 'Thème')
         self.theme_actions = {}
         theme_group = QActionGroup(self); theme_group.setExclusive(True)
@@ -1030,6 +1048,15 @@ class DownloaderWindow(QMainWindow):
     def _language_changed(self, language):
         for code, action in getattr(self, 'language_actions', {}).items():
             action.setChecked(code == language)
+
+    def _set_always_on_top(self, enabled):
+        visible, state, position = self.isVisible(), self.windowState(), self.pos()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
+        if not state & Qt.WindowState.WindowMaximized:
+            self.move(position)
+        self.setWindowState(state)
+        if visible:
+            self.show()
 
     def _open_options_menu(self):
         origin = self.options_button.mapToGlobal(QPoint(0, self.options_button.height()))
@@ -1092,11 +1119,15 @@ class DownloaderWindow(QMainWindow):
             self.setMinimumSize(780, 570)
             splitter = QSplitter(Qt.Orientation.Vertical)
             self.download_table = DownloadTable(self)
-            self.download_table.toolbar.addWidget(self.options_button)
             splitter.addWidget(self.download_table)
             outer.addWidget(splitter, 1)
         else:
-            source_layout.addWidget(self.options_button)
+            # Keep the full horizontal space available for scrolling tabs.
+            window_controls = self._layout(None, spacing=0)
+            for button in (self.options_button, self.pin_button):
+                button.setFixedHeight(28)
+                window_controls.addWidget(button)
+            source_layout.addLayout(window_controls)
 
         self.video_panel = QWidget()
         video = self._layout(self.video_panel, spacing=0)
@@ -1319,6 +1350,10 @@ class DownloaderWindow(QMainWindow):
             'Télécharger', self._start_download, 'primary', QStyle.StandardPixmap.SP_ArrowDown)
         self._size_download_action(self.download_button)
         self.download_button.setEnabled(False)
+        self.retry_failed_download_button = self._button('Reprendre', lambda: self._retry_download(), 'queueAction')
+        self._size_download_action(self.retry_failed_download_button)
+        self.retry_failed_download_button.hide()
+        actions.addWidget(self.retry_failed_download_button)
         actions.addWidget(self.download_button)
         self.video_action_panel.hide()
         video.addWidget(self.video_action_panel)
@@ -1395,9 +1430,9 @@ class DownloaderWindow(QMainWindow):
         bind_text(self.unlimited_rate_button, 'setAccessibleName', 'Supprimer la limite de téléchargement')
         bind_text(self.unlimited_rate_button, 'setToolTip', 'Supprimer immédiatement la limite, même pendant un téléchargement.')
         if self.list_view:
-            rate_controls = QWidget()
-            rate_row = self._layout(rate_controls, QHBoxLayout, spacing=6)
-            rate_row.setContentsMargins(8, 0, 0, 0)
+            rate_controls = QFrame(self, Qt.WindowType.Popup)
+            rate_controls.setObjectName('downloadRatePopup')
+            rate_row = self._layout(rate_controls, QHBoxLayout, margins=8, spacing=6)
             self.rate_limit_spinbox.setFixedWidth(90)
             self.rate_unit_combo.setFixedWidth(116)
         else:
@@ -1432,12 +1467,14 @@ class DownloaderWindow(QMainWindow):
         bottom.addWidget(self.download_queue_panel)
         self.shutdown_after_downloads_check = ui(QCheckBox(), text='Éteindre le PC à la fin' if self.list_view
                                                       else 'Arrêter après la fin des téléchargements')
+        bind_text(self.shutdown_after_downloads_check, 'setToolTip',
+                  'Éteindre le PC quand la file est vide, même si des téléchargements échouent. Décompte annulable de 30 secondes.')
         if self.list_view:
             self.download_panel.setParent(self)
             self.download_panel.hide()
             bind_text(self.shutdown_after_downloads_check, 'setAccessibleName', 'Éteindre le PC à la fin des téléchargements')
-            bind_text(self.shutdown_after_downloads_check, 'setToolTip', 'Éteindre le PC après le dernier téléchargement réussi. Décompte annulable de 30 secondes.')
-            self.download_table.set_rate_controls(rate_controls, self.shutdown_after_downloads_check)
+            self.download_status_bar = DownloadStatusBar(self, rate_controls, self.shutdown_after_downloads_check)
+            outer.addWidget(self.download_status_bar)
             self.download_table.refresh([])
         else:
             bottom.addWidget(self.shutdown_after_downloads_check, alignment=Qt.AlignmentFlag.AlignLeft)
@@ -1523,9 +1560,9 @@ class DownloaderWindow(QMainWindow):
         row.job = job
         row.description = f'{title} · {summary}'
         self._set_thumbnail(row.thumbnail, self.thumbnail_cache.get(video_id))
-        if 'progress' in job:
+        if 'progress' in job or job.get('paused'):
             row.status.addWidget(ui(QueueLabel(name='fieldLabel'), text='En pause'))
-            progress = job['progress']
+            progress = job.get('progress', 0)
             bar = Progress()
             if isinstance(progress, (int, float)) and 0 <= progress <= 100:
                 bar.configure(value=progress)
@@ -1544,6 +1581,10 @@ class DownloaderWindow(QMainWindow):
                 row.up_button = button
             else:
                 row.down_button = button
+        if job.get('paused'):
+            resume = self._button('Reprendre', lambda: self._resume_list_downloads((url,)), 'queueAction')
+            self._size_download_action(resume)
+            row.actions.addWidget(resume)
         row.remove_button = self._button(
             'Retirer', lambda checked=False: self._remove_scheduled_download(url), 'queueAction')
         self._size_download_action(row.remove_button)
@@ -1654,30 +1695,36 @@ class DownloaderWindow(QMainWindow):
 
     def eventFilter(self, watched, event):
         event_type = event.type()
+        if event_type == QEvent.Type.KeyPress:
+            if (event.key() not in (Qt.Key.Key_V, Qt.Key.Key_Insert)
+                    or not isinstance(watched, QWidget)
+                    or isinstance(watched, (QLineEdit, QPlainTextEdit, QAbstractSpinBox))
+                    or not event.matches(QKeySequence.StandardKey.Paste)):
+                return False
+            url = youtube_link_from_mime(QApplication.clipboard().mimeData())
+            if not url or watched.window() is not self:
+                return False
+            self._url_link_submitted(url)
+            event.accept()
+            return True
+
         drag_events = (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop)
-        if (event_type in (*drag_events, QEvent.Type.KeyPress)
-                and isinstance(watched, QWidget) and watched.window() is self):
-            if event_type in drag_events:
-                mime = event.mimeData()
-                partials = [item.toLocalFile() for item in mime.urls()
-                            if item.isLocalFile() and item.toLocalFile().lower().endswith('.part')]
-                if len(partials) == 1 and event.possibleActions() & Qt.DropAction.CopyAction:
-                    event.setDropAction(Qt.DropAction.CopyAction)
-                    event.accept()
-                    if event.type() == QEvent.Type.Drop:
-                        self._resume_dropped_partial(partials[0])
-                    return True
-                url = youtube_link_from_mime(mime)
-                if url:
-                    if event.type() == QEvent.Type.Drop:
-                        self._url_link_submitted(url)
-                    event.acceptProposedAction()
-                    return True
-            elif (not isinstance(watched, (QLineEdit, QPlainTextEdit, QAbstractSpinBox))
-                    and event.matches(QKeySequence.StandardKey.Paste)):
-                if self._paste_video_link():
-                    event.accept()
-                    return True
+        if event_type in drag_events and isinstance(watched, QWidget) and watched.window() is self:
+            mime = event.mimeData()
+            partials = [item.toLocalFile() for item in mime.urls()
+                        if item.isLocalFile() and item.toLocalFile().lower().endswith('.part')]
+            if len(partials) == 1 and event.possibleActions() & Qt.DropAction.CopyAction:
+                event.setDropAction(Qt.DropAction.CopyAction)
+                event.accept()
+                if event_type == QEvent.Type.Drop:
+                    self._resume_dropped_partial(partials[0])
+                return True
+            url = youtube_link_from_mime(mime)
+            if url:
+                if event_type == QEvent.Type.Drop:
+                    self._url_link_submitted(url)
+                event.acceptProposedAction()
+                return True
         if (event_type in (QEvent.Type.Resize, QEvent.Type.Show) and hasattr(self, 'scroll_area')
                 and watched is self.scroll_area.viewport()):
             self.after_idle(self._update_scroll_cue)
@@ -1718,6 +1765,23 @@ class DownloaderWindow(QMainWindow):
         painter.setPen(QPen(QColor(ink),1.6))
         for y in (5,10,15):painter.drawLine(3,y,17,y)
         painter.end(); self.options_button.setIcon(QIcon(icon))
+        pin = QPixmap(20, 20)
+        pin.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pin)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(ink), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                            Qt.PenJoinStyle.RoundJoin))
+        painter.translate(10, 10)
+        painter.rotate(35)
+        path = QPainterPath()
+        path.moveTo(-4, -7)
+        for x, y in ((4, -7), (3, -6), (3, -1), (6, 2), (-6, 2), (-3, -1), (-3, -6)):
+            path.lineTo(x, y)
+        path.closeSubpath()
+        painter.drawPath(path)
+        painter.drawLine(0, 2, 0, 8)
+        painter.end()
+        self.pin_button.setIcon(QIcon(pin))
         pause_icon = QPixmap(16, 16)
         pause_icon.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pause_icon)
@@ -1725,6 +1789,32 @@ class DownloaderWindow(QMainWindow):
             painter.fillRect(x, 3, 3, 10, QColor(ink))
         painter.end()
         self.pause_download_button.setIcon(QIcon(pause_icon))
+        if self.list_view:
+            rate_icon = QPixmap(18, 18)
+            rate_icon.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(rate_icon)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            pen = QPen(QColor(accent))
+            pen.setWidthF(1.6)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawArc(QRectF(2.5, 4.5, 13, 13), 0, 180 * 16)
+            painter.drawLine(QPoint(9, 12), QPoint(13, 7))
+            painter.end()
+            self.download_status_bar.rate_button.setIcon(QIcon(rate_icon))
+            defaults_icon = QPixmap(rate_icon.size())
+            defaults_icon.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(defaults_icon)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(pen)
+            painter.translate(9, 9)
+            painter.drawEllipse(QRectF(-5, -5, 10, 10))
+            painter.drawEllipse(QRectF(-1.5, -1.5, 3, 3))
+            for _ in range(8):
+                painter.drawLine(QPoint(0, -5), QPoint(0, -7))
+                painter.rotate(45)
+            painter.end()
+            self.download_status_bar.defaults_button.setIcon(QIcon(defaults_icon))
         self.setStyleSheet(f'''
             QWidget {{font-family:'Segoe UI';font-size:13px;color:{ink};}}
             QMainWindow, QWidget#content {{background:{bg};}}
@@ -1783,14 +1873,26 @@ class DownloaderWindow(QMainWindow):
             QListWidget#defaultSubtitleLanguages::item {{min-height:22px;padding:2px 4px;}}
             QListWidget#defaultSubtitleLanguages::item:selected {{background:{tint};color:{ink};}}
             QFrame#downloadTable {{background:{bg};}}
+            QFrame#downloadStatusBar {{background:{bg};border-top:1px solid {line};}}
+            QFrame#downloadStatusBar QLabel, QFrame#downloadStatusBar QCheckBox,
+            QFrame#downloadStatusBar QToolButton {{font-size:11px;}}
+            QFrame#downloadStatusBar QLabel#downloadStatusMetric {{border-left:1px solid {line};padding:0 8px;}}
+            QFrame#downloadStatusBar QCheckBox {{border-left:1px solid {line};padding-left:8px;}}
+            QFrame#downloadStatusDivider {{background:{line};border:0;}}
+            QFrame#downloadStatusBar QToolButton {{background:transparent;border:0;border-radius:4px;padding:0 6px;}}
+            QFrame#downloadStatusBar QToolButton:hover, QFrame#downloadStatusBar QToolButton:focus {{background:{tint};}}
+            QToolButton#clearDownloadSelection {{background:transparent;border:0;border-radius:4px;font-size:18px;}}
+            QToolButton#clearDownloadSelection:hover, QToolButton#clearDownloadSelection:focus {{background:{tint};}}
+            QFrame#downloadRatePopup {{background:{surface};border:1px solid {line};border-radius:6px;}}
             QPlainTextEdit#selectedVideoDescription {{background:{surface};border:1px solid {line};padding:6px;}}
             QPushButton {{background:{surface};border:1px solid {line};border-radius:7px;padding:9px 14px;min-height:19px;}}
             QPushButton:hover {{background:{tint};border-color:{accent};}}
             QPushButton#addVideo {{background:{tint};color:{accent};border-color:{line};padding:0;font-size:32px;font-weight:500;}}
             QPushButton#addVideo:hover, QPushButton#addVideo:focus {{border-color:{accent};}}
-            QPushButton#optionsButton {{background:transparent;border:1px solid transparent;border-radius:4px;padding:0;min-height:0;}}
-            QPushButton#optionsButton:hover {{background:{tint};border-color:transparent;}}
-            QPushButton#optionsButton:focus {{border-color:{ink};}}
+            QPushButton#optionsButton, QPushButton#pinButton {{background:transparent;border:1px solid transparent;border-radius:4px;padding:0;min-height:0;}}
+            QPushButton#optionsButton:hover, QPushButton#pinButton:hover {{background:{tint};border-color:transparent;}}
+            QPushButton#pinButton:checked {{background:{tint};border-color:{accent};}}
+            QPushButton#optionsButton:focus, QPushButton#pinButton:focus {{border-color:{ink};}}
             QMenu {{background:{surface};color:{ink};border:1px solid {line};padding:5px;}}
             QMenu::item {{padding:7px 28px 7px 20px;border-radius:4px;}}
             QMenu::item:selected {{background:{tint};}}
@@ -1801,6 +1903,7 @@ class DownloaderWindow(QMainWindow):
             QPushButton#primary:disabled {{background:{line};color:{muted};}}
             QPushButton[downloadAction="true"] {{padding:0 12px;min-height:38px;font-weight:600;}}
             QPushButton#pauseTransfer {{padding:0;}}
+            QPushButton#listTransferAction, QPushButton[listToolbarAction="true"] {{padding:4px 6px;min-height:17px;}}
             QPushButton#queueArrow {{padding:0;min-height:0;font-size:14px;}}
             QPushButton#quiet {{background:transparent;border:1px solid transparent;color:{muted};}}
             QPushButton#quiet:hover {{background:{tint};color:{ink};}}
@@ -1947,7 +2050,9 @@ class DownloaderWindow(QMainWindow):
         self.analysis_panel.setVisible(active and not show_summary)
         self.analysis_result_panel.setVisible(not active and not show_summary)
         self.video_settings_panel.setVisible(ready and not show_summary)
-        self.video_action_panel.setVisible(ready and not show_summary)
+        can_retry = bool(self.download_failures.get(url, {}).get('job'))
+        self.retry_failed_download_button.setVisible(can_retry and not show_summary)
+        self.video_action_panel.setVisible((ready or can_retry) and not show_summary)
         if show_summary:
             bind_text(self.queued_video_summary, 'setText', self._queued_download_summary(job, detailed=True))
             self.edit_queued_video_button.setVisible(
@@ -2184,14 +2289,26 @@ class DownloaderWindow(QMainWindow):
             detail += (
                 ' Lorsqu’ils seront reçus, ils seront automatiquement découpés '
                 'et recalés sur l’extrait.')
+        detail += (
+            f'\n\nSans réponse, cette fenêtre se ferme automatiquement après '
+            f'{SUBTITLE_RETRY_DIALOG_TIMEOUT_MS // 1000} s.')
         if error:
             detail += '\n\n' + str(error)
         bind_text(dialog, 'setInformativeText', detail)
         retry = add_translated(dialog, 'addButton', 'Réessayer les sous-titres', QMessageBox.ButtonRole.AcceptRole)
-        add_translated(dialog, 'addButton', 'Plus tard', QMessageBox.ButtonRole.RejectRole)
+        later = add_translated(dialog, 'addButton', 'Plus tard', QMessageBox.ButtonRole.RejectRole)
         dialog.setDefaultButton(retry)
+        dialog.setEscapeButton(later)
+        timeout = QTimer(dialog)
+        timeout.setSingleShot(True)
+        timeout.setTimerType(Qt.TimerType.PreciseTimer)
+        timeout.timeout.connect(dialog.reject)
+        timeout.start(SUBTITLE_RETRY_DIALOG_TIMEOUT_MS)
         dialog.exec()
-        return dialog.clickedButton() is retry
+        timeout.stop()
+        retry_requested = dialog.clickedButton() is retry
+        dialog.deleteLater()
+        return retry_requested
 
     def _show_diagnostic(self):
         dialog = QDialog(self); bind_text(dialog, 'setWindowTitle', 'Diagnostic YouTube'); dialog.resize(760,510)

@@ -94,6 +94,7 @@
 <message><source>Modifier</source><translation>Edit</translation></message>
 <message><source>Télécharger</source><translation>Download</translation></message>
 <message><source>Ajouter à la file</source><translation>Add to queue</translation></message>
+<message><source>Impossible d’ajouter « %1 » à la file. Vérifiez les flux et les paramètres de l’extrait.</source><translation>Could not add “%1” to the queue. Check the streams and clip settings.</translation></message>
 <message><source>Mettre à jour la file</source><translation>Update queue</translation></message>
 <message><source>Télécharger à nouveau</source><translation>Download again</translation></message>
 <message><source>Télécharger en priorité</source><translation>Download first</translation></message>
@@ -139,7 +140,7 @@
 <message><source>Éteindre le PC à la fin</source><translation>Shut down PC when finished</translation></message>
 <message><source>Arrêter après la fin des téléchargements</source><translation>Shut down after downloads finish</translation></message>
 <message><source>Éteindre le PC à la fin des téléchargements</source><translation>Shut down PC when downloads finish</translation></message>
-<message><source>Éteindre le PC après le dernier téléchargement réussi. Décompte annulable de 30 secondes.</source><translation>Shut down PC after the last successful download. Cancelable 30-second countdown.</translation></message>
+<message><source>Éteindre le PC quand la file est vide, même si des téléchargements échouent. Décompte annulable de 30 secondes.</source><translation>Shut down the PC when the queue is empty, even if some downloads fail. Cancelable 30-second countdown.</translation></message>
 <message><source>Arrêt de l’ordinateur</source><translation>Computer shutdown</translation></message>
 <message><source>Tous les téléchargements sont terminés.</source><translation>All downloads have finished.</translation></message>
 <message><source>Annuler l’arrêt</source><translation>Cancel shutdown</translation></message>
@@ -159,6 +160,7 @@
 <message><source>Langues obtenues :</source><translation>Downloaded languages:</translation></message>
 <message><source>Langues à réessayer :</source><translation>Languages to retry:</translation></message>
 <message><source>Réessayer uniquement les langues manquantes ?</source><translation>Retry only the missing languages?</translation></message>
+<message><source>Sans réponse, cette fenêtre se ferme automatiquement après %1 s.</source><translation>If no action is taken, this window closes automatically after %1 seconds.</translation></message>
 <message><source>Sous-titres non téléchargés</source><translation>Subtitles not downloaded</translation></message>
 <message><source>La vidéo a été téléchargée, mais aucun fichier de sous-titres n’a été obtenu.</source><translation>The video was downloaded, but no subtitle files were retrieved.</translation></message>
 <message><source>Réessayer uniquement les sous-titres ?</source><translation>Retry only the subtitles?</translation></message>
@@ -179,6 +181,10 @@
 <message><source>À réparer</source><translation>Needs repair</translation></message>
 <message><source>Vérification au démarrage…</source><translation>Checking on startup…</translation></message>
 <message><source>Réglages par défaut</source><translation>Default settings</translation></message>
+<message><source>Résolution vidéo</source><translation>Video resolution</translation></message>
+<message><source>Le plus compact possible</source><translation>Smallest available</translation></message>
+<message><source>Compact</source><translation>Compact</translation></message>
+<message><source>Le mode compact choisit la plus petite taille estimée à la résolution retenue, selon le conteneur.</source><translation>Compact mode picks the smallest estimated size at the selected resolution, subject to container compatibility.</translation></message>
 <message><source>Réglages par défaut…</source><translation>Default settings…</translation></message>
 <message><source>Ces choix s’appliquent aux prochains liens ajoutés.</source><translation>These settings apply to links added from now on.</translation></message>
 <message><source>Automatique</source><translation>Automatic</translation></message>
@@ -191,7 +197,6 @@
 <message><source>Langues des sous-titres par défaut</source><translation>Default subtitle languages</translation></message>
 <message><source>Langue d’origine</source><translation>Original language</translation></message>
 <message><source>Choisissez au moins un média ou une langue de sous-titres.</source><translation>Choose at least one media type or subtitle language.</translation></message>
-<message><source>Effacer les terminés</source><translation>Clear completed</translation></message>
 <message><source>Téléchargements. Glissez une ligne pour changer son ordre. Les colonnes Vidéo, Audio et Sous-titres ouvrent les flux.</source><translation>Downloads. Drag a row to reorder it. The Video, Audio and Subtitles columns open stream choices.</translation></message>
 <message><source>Nom</source><translation>Name</translation></message>
 <message><source>Durée</source><translation>Duration</translation></message>
@@ -208,6 +213,7 @@
 <message><source>En cours</source><translation>In progress</translation></message>
 <message><source>En attente · %1</source><translation>Queued · %1</translation></message>
 <message><source>Terminé · SRT manquants</source><translation>Completed · missing SRT</translation></message>
+<message><source>Téléchargement échoué</source><translation>Download failed</translation></message>
 <message><source>✓ Terminé</source><translation>✓ Completed</translation></message>
 <message><source>Terminé</source><translation>Completed</translation></message>
 <message><source>terminé</source><translation>complete</translation></message>
@@ -459,5 +465,39 @@
 <message><source>Installez FFmpeg depuis la section Dépendances ou ajoute FFmpeg au PATH Windows.</source><translation>Install FFmpeg from Dependencies or add FFmpeg to the Windows PATH.</translation></message>
 <message><source>%1 Lorsqu’ils seront reçus, ils seront automatiquement découpés et recalés sur l’extrait.</source><translation>%1 Once received, they will be automatically trimmed and synchronized to the excerpt.</translation></message>
 <message><source>%1 + sous-titres</source><translation>%1 + subtitles</translation></message>
+<message><source>État global des téléchargements</source><translation>Overall download status</translation></message>
+<message><source>Régler la limite de vitesse (%1)</source><translation>Set the speed limit (%1)</translation></message>
+<message><source>Vidéo auto</source><translation>Auto video</translation></message>
+<message><source>Audio original</source><translation>Original audio</translation></message>
+<message><source>Audio %1</source><translation>Audio %1</translation></message>
+<message><source>Sans SRT</source><translation>No SRT</translation></message>
+<message><source>VO</source><translation>Orig.</translation></message>
+<message><source>Conteneur : %1
+Vidéo : %2
+Audio : %3
+Sous-titres : %4</source><translation>Container: %1
+Video: %2
+Audio: %3
+Subtitles: %4</translation></message>
+<message><source>Vitesse actuelle</source><translation>Current speed</translation></message>
+<message><source>Taille totale estimée des téléchargements programmés et terminés</source><translation>Estimated total size of scheduled and completed downloads</translation></message>
+<message><source>Temps restant estimé des transferts en cours et en attente</source><translation>Estimated time remaining for active and queued downloads</translation></message>
+<message><source>Total %1</source><translation>Total %1</translation></message>
+<message><source>Restant %1</source><translation>Remaining %1</translation></message>
+<message><source>Démarrer / reprendre</source><translation>Start / resume</translation></message>
+<message><source>Pause</source><translation>Pause</translation></message>
+<message><source>Arrêter</source><translation>Stop</translation></message>
+<message><source>Supprimer</source><translation>Remove</translation></message>
+<message><source>Désélectionner</source><translation>Clear selection</translation></message>
+<message><source>Tout sélectionner</source><translation>Select all</translation></message>
+<message><source>Garder au premier plan</source><translation>Always on top</translation></message>
+<message><source>1 ligne sélectionnée</source><translation>1 row selected</translation></message>
+<message><source>%1 lignes sélectionnées</source><translation>%1 rows selected</translation></message>
+<message><source>Supprimer de la liste</source><translation>Remove from list</translation></message>
+<message><source>Arrêter les téléchargements</source><translation>Stop downloads</translation></message>
+<message><source>Supprimer cette ligne de la liste ? Les fichiers sont conservés.</source><translation>Remove this row from the list? Files will be kept.</translation></message>
+<message><source>Supprimer ces %1 lignes de la liste ? Les fichiers sont conservés.</source><translation>Remove these %1 rows from the list? Files will be kept.</translation></message>
+<message><source>Arrêter ce téléchargement ? Les liens et les fichiers sont conservés.</source><translation>Stop this download? Links and files will be kept.</translation></message>
+<message><source>Arrêter ces %1 téléchargements ? Les liens et les fichiers sont conservés.</source><translation>Stop these %1 downloads? Links and files will be kept.</translation></message>
 </context>
 </TS>

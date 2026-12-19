@@ -82,8 +82,14 @@ class Translations(unittest.TestCase):
                 self.assertIn('i/s', window.height_combo.sourceText(0))
                 self.assertEqual(window.selected_video_title.text(), 'Télécharger')
                 self.assertIn('Français', window.selected_video_meta.text())
-                self.assertIn('Télécharger', window.queue_tabs.accessibleTabName(0))
-                self.assertIn('Analyzed', window.queue_tabs.accessibleTabName(0))
+                self.assertEqual(window.pin_button.toolTip(), 'Always on top')
+                if list_view:
+                    self.assertEqual(window.download_table.select_all.text(), '')
+                    self.assertEqual(window.download_table.select_all.accessibleName(), 'Select all')
+                    self.assertEqual(window.download_table.select_all.toolTip(), 'Select all')
+                else:
+                    self.assertIn('Télécharger', window.queue_tabs.accessibleTabName(0))
+                    self.assertIn('Analyzed', window.queue_tabs.accessibleTabName(0))
                 self.assertEqual(window._capture_tab_settings(), before)
                 self.assertEqual(window._selection(), selection)
                 self.assertIs(window.download_thread, worker)
@@ -109,7 +115,12 @@ class Translations(unittest.TestCase):
         self.assertTrue(next_window.language_actions['en'].isChecked())
         self.assertFalse(next_window.language_actions['fr'].isChecked())
         self.assertEqual([a.text() for a in next_window.options_menu.actions() if not a.isSeparator()],
-                         ['Theme', 'Language', 'Dependencies'])
+                         ['Default settings…', 'Theme', 'Language', 'Dependencies'])
+        self.assertEqual(next_window.download_status_bar.defaults_button.accessibleName(), 'Default settings…')
+        self.assertIn('Auto video', next_window.download_status_bar.defaults_button.text())
+        self.assertIn('Container:', next_window.download_status_bar.defaults_button.toolTip())
+        self.assertEqual(next_window.download_status_bar.rate_button.text(), 'Unlimited')
+        self.assertEqual(next_window.download_status_bar.eta.text(), 'Remaining —')
 
     def test_translated_choice_still_selects_the_same_format_and_rate_unit(self):
         window = self.window()
@@ -134,11 +145,14 @@ class Translations(unittest.TestCase):
         dialog = FormatDefaultsDialog(window, window.download_defaults)
         self.assertEqual(dialog.windowTitle(), 'Default settings')
         self.assertEqual(dialog.video.itemText(1), '360p if available')
+        dialog.video_codec.setCurrentIndex(dialog.video_codec.findData('compact'))
+        self.assertEqual(dialog.video_codec.currentText(), 'Smallest available')
         dialog.audio.setCurrentIndex(dialog.audio.findData('fr'))
         self.assertEqual(dialog.audio.itemText(dialog.audio.currentIndex()), 'French if available')
         choices = dialog.choices()
         window._set_language('fr')
         self.assertEqual(dialog.windowTitle(), 'Réglages par défaut')
+        self.assertEqual(dialog.video_codec.currentText(), 'Le plus compact possible')
         self.assertEqual(dialog.audio.itemText(dialog.audio.currentIndex()), 'Français si disponible')
         self.assertEqual(dialog.choices(), choices)
 

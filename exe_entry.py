@@ -12,6 +12,7 @@ def main():
     setup_logging(base)
     from youtube_downloader_gui import YoutubeDownloaderApp
     from qt_window import application
+    from taskbar_drop import TaskbarButtons, show_downloader
     if len(sys.argv) == 3 and sys.argv[1] == '--self-test':
         from dataclasses import asdict
         result = {'ok': False, 'frozen': bool(getattr(sys, 'frozen', False))}
@@ -23,6 +24,10 @@ def main():
             YoutubeDownloaderApp._save_download_checkpoint = lambda self, **kwargs: None
             app = YoutubeDownloaderApp(list_view=True)
             app.hide()
+            # The isolated probe has no taskbar button, but it must be able to
+            # load the packaged Windows automation bindings and resolve an AppID.
+            buttons = TaskbarButtons(sys.executable)
+            result['taskbar_drop'] = bool(buttons.condition)
             deadline = time.monotonic() + 90
             while not app.dependency_states or app.dependency_busy:
                 if time.monotonic() > deadline: raise RuntimeError('Startup checks timed out')
@@ -32,7 +37,8 @@ def main():
             result['ok'] = all(item.ok for item in app.dependency_states)
             result['window'] = app.windowTitle()
             result['interface'] = 'PySide6'
-            result['list_view'] = not app.download_table.isHidden()
+            result['list_view'] = (not app.download_table.isHidden()
+                                   and not app.download_status_bar.isHidden())
             result['no_tkinter'] = 'tkinter' not in sys.modules
             from qt_i18n import language_manager
             language = language_manager().language
@@ -40,11 +46,13 @@ def main():
             english = (app.windowTitle() == 'YouTube Downloader'
                        and app.download_table.tree.headerItem().text(1) == 'Duration'
                        and [action.text() for action in app.options_menu.actions() if not action.isSeparator()]
-                           == ['Theme', 'Language', 'Dependencies'])
+                           == ['Default settings…', 'Theme', 'Language', 'Dependencies']
+                       and app.download_table.remove_button.text() == 'Remove')
             language_manager().set_language('fr')
             result['translations'] = (english and app.windowTitle() == 'Téléchargeur YouTube'
                                       and [action.text() for action in app.options_menu.actions() if not action.isSeparator()]
-                                          == ['Thème', 'Langue', 'Dépendances'])
+                                          == ['Réglages par défaut…', 'Thème', 'Langue', 'Dépendances']
+                                      and app.download_table.remove_button.text() == 'Supprimer')
             language_manager().set_language(language)
             result['base'] = str(base)
             log_event('application.self_test', ok=result['ok'], dependencies=result['dependencies'])
@@ -55,7 +63,7 @@ def main():
             Path(sys.argv[2]).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
         return 0 if result['ok'] else 1
     app = YoutubeDownloaderApp(list_view='--onglets' not in sys.argv)
-    app.show()
+    show_downloader(app)
     return application().exec()
 
 

@@ -28,7 +28,8 @@ def main():
         raise SystemExit('La sortie doit être un fichier .exe à la racine du projet.')
     if sys.platform != 'win32' or sys.version_info < (3, 11):
         raise SystemExit('Windows et Python 3.11+ sont nécessaires pour compiler.')
-    for module, package in [('PyInstaller', 'PyInstaller==6.13.0'), ('PySide6', 'PySide6==6.9.1')]:
+    for module, package in [('PyInstaller', 'PyInstaller==6.13.0'), ('PySide6', 'PySide6==6.9.1'),
+                            ('comtypes', 'comtypes==1.4.11')]:
         if importlib.util.find_spec(module) is None:
             run([sys.executable, '-m', 'pip', 'install', package])
     from compile_translations import compile_translations
@@ -87,7 +88,7 @@ def main():
         report = work / 'build-check.json'
         run([stage / (NAME + '.exe'), '--self-test', report], cwd=work, env=env, timeout=120)
         result = json.loads(report.read_text(encoding='utf-8'))
-        if not all(result.get(key) for key in ('ok', 'frozen', 'no_tkinter', 'list_view', 'translations')):
+        if not all(result.get(key) for key in ('ok', 'frozen', 'no_tkinter', 'list_view', 'translations', 'taskbar_drop')):
             raise RuntimeError(str(result))
         # Verify the copied multimedia binaries with Python/system FFmpeg removed from PATH.
         run([stage_deps / 'ffmpeg.exe', '-v', 'error', '-i', ROOT / 'tests/fixtures/video.mp4',

@@ -157,13 +157,14 @@ def _video_keyframe_times(ffprobe, path, start=None, end=None, headers=None, tim
 
 def _media_streams(ffprobe, path):
     completed = subprocess.run(
-        [ffprobe, "-v", "error", "-show_entries", "stream=codec_type,codec_name",
+        [ffprobe, "-v", "error", "-show_entries", "stream=codec_type,codec_name:stream_tags=title",
          "-of", "json", path],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         creationflags=CREATE_NO_WINDOW,
+        timeout=15,
     )
     if completed.returncode != 0:
         raise RuntimeError((completed.stderr or "FFprobe n’a pas pu lire les pistes.").strip())

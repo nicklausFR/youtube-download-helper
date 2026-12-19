@@ -78,25 +78,36 @@ def audio_options(formats: list[Format], mode: str, container: str,
     return ordered
 
 
+def compatible_video_formats(formats: list[Format], mode: str, container: str,
+                             automatic: bool) -> list[Format]:
+    compatible = []
+    for fmt in formats:
+        audio = fmt.get("acodec")
+        has_audio = audio not in (None, "none")
+        if mode == "video_only" and has_audio:
+            continue
+        if automatic and (codec_name(fmt.get("vcodec")) != "H.264"
+                          or (has_audio and codec_name(audio) != "AAC")):
+            continue
+        if format_fits_container(fmt, container):
+            compatible.append(fmt)
+    return compatible
+
+
 def video_options(formats_by_height: dict[int, list[Format]], mode: str,
                   container: str, automatic: bool, selected_text: str,
-                  preferred_height: int | None, selected_codec: str) -> VideoOptions:
+                  preferred_height: int | None, selected_codec: str, *,
+                  nearest_height: bool = False, preferred_format_id: str | None = None) -> VideoOptions:
+    def rank(fmt):
+        return (str(fmt.get("format_id")) == preferred_format_id,
+                fmt.get("protocol") == "https", fmt.get("tbr") or 0)
+
     groups = {}
     for height, formats in formats_by_height.items():
-        for fmt in formats:
-            if mode == "video_only" and fmt.get("acodec") not in (None, "none"):
-                continue
-            if automatic and codec_name(fmt.get("vcodec")) != "H.264":
-                continue
-            if automatic and fmt.get("acodec") not in (None, "none") and codec_name(fmt.get("acodec")) != "AAC":
-                continue
-            if not format_fits_container(fmt, container):
-                continue
+        for fmt in compatible_video_formats(formats, mode, container, automatic):
             key = (height, codec_name(fmt.get("vcodec")), fmt.get("fps") or 0,
                    fmt.get("dynamic_range") or "", fmt.get("acodec") or "none")
-            rank = (fmt.get("protocol") == "https", fmt.get("tbr") or 0)
-            if key not in groups or rank > (
-                    groups[key].get("protocol") == "https", groups[key].get("tbr") or 0):
+            if key not in groups or rank(fmt) > rank(groups[key]):
                 groups[key] = fmt
     videos = sorted(groups.values(), key=lambda fmt: (
         int(fmt["height"]), codec_name(fmt.get("vcodec")), fmt.get("fps") or 0,
@@ -116,6 +127,10 @@ def video_options(formats_by_height: dict[int, list[Format]], mode: str,
     if chosen is None:
         match = re.match(r"^(\d+)p", selected_text or "")
         requested_height = int(match.group(1)) if match else preferred_height
+        if nearest_height and requested_height is not None and profiles:
+            requested_height = min(
+                (height for height, _ in profiles),
+                key=lambda height: (abs(height - requested_height), height))
         matching = [profile for profile in profiles if profile[0] == requested_height]
         if matching:
             chosen = max(matching, key=lambda profile: profile[1])
@@ -167,6 +182,34 @@ def best_video_for_height(formats: list[Format]) -> Format | None:
     video_only = [fmt for fmt in formats if fmt.get("vcodec") not in (None, "none")
                   and fmt.get("acodec") == "none"]
     return max(video_only or formats, key=codec_rank)
+
+
+def default_video_format(formats_by_height: dict[int, list[Format]], mode: str, container: str,
+                         automatic: bool, height: int | None, codec: str, *,
+                         duration: float | None, separate_audio: bool) -> Format | None:
+    options = video_options(formats_by_height, mode, container, automatic, "", height, "H.264",
+                            nearest_height=True)
+    fallback = max(options.formats, key=lambda fmt: (fmt.get("acodec") == "none", codec_rank(fmt)),
+                   default=None)
+    if fallback is None or codec == "auto":
+        return fallback
+
+    height = int(fallback["height"])
+    candidates = compatible_video_formats(formats_by_height[height], mode, container, automatic)
+    if codec != "compact":
+        preferred = [fmt for fmt in candidates if codec_name(fmt.get("vcodec")) == codec]
+        return max(preferred, key=lambda fmt: (fmt.get("fps") or 0, fmt.get("acodec") == "none",
+                                               fmt.get("protocol") == "https", codec_rank(fmt)),
+                   default=fallback)
+
+    if mode == "video":
+        with_selected_audio = [fmt for fmt in candidates
+                               if (fmt.get("acodec") in (None, "none")) == separate_audio]
+        candidates = with_selected_audio or candidates
+    measured = [(size, fmt) for fmt in candidates if (size := estimated_bytes(fmt, duration)) is not None]
+    best = min(measured, key=lambda item: (item[0], -(item[1].get("fps") or 0),
+                                           item[1].get("protocol") != "https"), default=None)
+    return best[1] if best else fallback
 
 
 def best_audio(formats: list[Format]) -> Format | None:
@@ -261,6 +304,17 @@ def estimate_size_label(selection: Format | None, mode: str,
         return "Taille estimée : —"
     if mode == "subtitles":
         return ""
+    size = estimated_download_size(selection, mode, duration, clip)
+    if size is None:
+        return "Taille estimée : indisponible pour ce choix"
+    suffix = " + sous-titres" if subtitles else ""
+    return f"Taille estimée : ≈ {human_size(size)}{suffix}"
+
+
+def estimated_download_size(selection: Format | None, mode: str,
+                            duration: float | None, clip: tuple | None = None) -> int | None:
+    if not selection or mode in ("subtitles", "subtitles_retry"):
+        return None
     streams = ([selection["video"]] if selection.get("video") else [])
     streams += list(selection.get("audios") or
                     ([selection["audio"]] if selection.get("audio") else []))
@@ -281,10 +335,7 @@ def estimate_size_label(selection: Format | None, mode: str,
         if clip_duration is not None and isinstance(duration, (int, float)) and duration > 0:
             sizes = [int(size * clip_duration / duration) if size is not None else None
                      for size in sizes]
-    if not sizes or any(size is None for size in sizes):
-        return "Taille estimée : indisponible pour ce choix"
-    suffix = " + sous-titres" if subtitles else ""
-    return f"Taille estimée : ≈ {human_size(sum(sizes))}{suffix}"
+    return sum(sizes) if sizes and all(size is not None for size in sizes) else None
 
 
 def clip_validation_error(settings: str, mode: str, start_text: str,

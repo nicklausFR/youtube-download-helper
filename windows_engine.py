@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from clip_strategy import NativeClipUnsupported, download_indexed_stream
 from download_rate import MAX_RATE_BPS, MIN_RATE_BPS
 from core_chapters import _arranged_clip_chapters, _ffmetadata_escape
@@ -816,24 +816,33 @@ class WindowsEngineMixin:
     def _download_subtitles_only(
             self, url, folder, subtitle_lang, options, session, clip=None,
             retry=False):
-        results, error = self._download_subtitle_files(
-            url, folder, subtitle_lang, options, clip)
+        media_path = None
+        if retry:
+            media_path = next((
+                path for path in self.download_results
+                if os.path.isfile(path) and path.lower().endswith(".mkv")
+                and os.path.realpath(os.path.dirname(path)) == os.path.realpath(folder)
+            ), None)
+            existing = self._existing_subtitle_codes(media_path)
+            subtitle_lang = ",".join(code for code in subtitle_lang.split(",")
+                                     if code and code.casefold() not in existing)
+            if not subtitle_lang:
+                self._emit_event(("subtitle_retry_done", [], folder))
+                return
+        # A retry must only pick up SRTs from this request, even when several
+        # videos have just downloaded subtitles into the same destination.
+        workspace = (tempfile.TemporaryDirectory(prefix=".subtitle-retry-", dir=folder, ignore_cleanup_errors=True)
+                     if retry else nullcontext(folder))
+        with workspace as output_folder:
+            results, error = self._download_subtitle_files(url, output_folder, subtitle_lang, options, clip)
+            completed, missing = self._subtitle_language_outcome(results, subtitle_lang)
+            delivered_results = (self._deliver_retried_subtitles(media_path, results, folder)
+                                 if retry and not self.cancel_requested else results)
         if self.cancel_requested:
             self._emit_event(("download_cancelled",))
             return
-        completed, missing = self._subtitle_language_outcome(
-            results, subtitle_lang)
-        delivered_results = results
-        if retry and results:
-            media_path = next((
-                path for path in self.download_results
-                if os.path.isfile(path)
-                and os.path.splitext(path)[1].lower() == ".mkv"
-                and os.path.realpath(os.path.dirname(path)) == os.path.realpath(folder)
-            ), None)
-            if media_path:
-                self._mux_subtitles_into_mkv(media_path, results)
-                delivered_results = [media_path]
+        if retry:
+            error = (error or "Certaines langues demandées restent indisponibles.") if missing else ""
         if error:
             retry_languages = ",".join(missing) or subtitle_lang
             request = (
@@ -857,6 +866,40 @@ class WindowsEngineMixin:
             "subtitle_retry_done" if retry else "download_done",
             delivered_results, folder))
 
+    def _existing_subtitle_codes(self, media_path):
+        codes = {
+            Path(path).stem.rsplit(".", 1)[-1].casefold()
+            for path in self.download_results
+            if path.lower().endswith(".srt") and os.path.isfile(path)
+        }
+        if media_path and (ffprobe := ffprobe_for(self.ffmpeg)):
+            try:
+                streams = self._read_media_streams(ffprobe, media_path)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                return codes
+            for stream in streams:
+                if stream.get("codec_type") == "subtitle":
+                    title = stream.get("tags", {}).get("title", "")
+                    match = re.search(r"\(([\w-]+)\)$", title)
+                    if match:
+                        codes.add(match[1].casefold())
+        return codes
+
+    def _deliver_retried_subtitles(self, media_path, results, folder):
+        if media_path and results:
+            try:
+                self._mux_subtitles_into_mkv(media_path, results)
+                return [media_path]
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                self._emit_event(("subtitle_phase", f"Échec de l’intégration au MKV : {error}"))
+        if self.cancel_requested:
+            return []
+        paths = []
+        for path in results:
+            destination = self._available_output_path(path, folder)
+            os.replace(path, destination)
+            paths.append(destination)
+        return paths
 
     @staticmethod
     def _available_output_path(source, folder):
@@ -1053,6 +1096,8 @@ class WindowsEngineMixin:
         if os.path.splitext(media_path)[1].lower() != ".mkv":
             raise RuntimeError(
                 "Les sous-titres intégrés nécessitent un fichier final MKV.")
+        if not self.ffmpeg:
+            raise RuntimeError("FFmpeg est nécessaire pour intégrer les sous-titres dans le MKV.")
 
         ffprobe = ffprobe_for(self.ffmpeg)
         if not ffprobe:

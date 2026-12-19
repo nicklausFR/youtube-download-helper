@@ -1,9 +1,10 @@
-from qt_i18n import bind_text, message
+from qt_i18n import bind_text, message, tr
 import json
 import io
 import logging
 from app_logging import log_event, log_path, setup_logging, catalog_summary
 import urllib.request
+from collections import deque
 from contextlib import contextmanager
 from http.client import HTTPException
 from automatic_session import provider_options
@@ -19,7 +20,7 @@ import threading
 import time
 from qt_controls import Value, messagebox
 from qt_window import DownloaderWindow, ShutdownCountdown, application
-from qt_download_list import DEFAULT_FORMATS
+from qt_download_list import DEFAULT_FORMATS, VIDEO_CODEC_CHOICES
 from PySide6.QtCore import QSettings, QSignalBlocker
 from PySide6.QtWidgets import QDialog
 from urllib.parse import urlencode
@@ -43,8 +44,8 @@ from core_formats import (
 )
 from core_chapters import _arranged_clip_chapters, _ffmetadata_escape
 from core_selection import (
-    MediaCatalog, format_size, codec_rank, best_video_for_height, best_audio,
-    select_formats, estimate_size_label, clip_validation_error, clip_range,
+    MediaCatalog, format_size, codec_rank, best_video_for_height, best_audio, default_video_format,
+    select_formats, estimate_size_label, estimated_download_size, clip_validation_error, clip_range,
     DownloadRequest, audio_options, video_options,
 )
 from core_progress import (
@@ -117,6 +118,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self.list_view = list_view
         self.download_defaults = self._read_format_defaults() if list_view else DEFAULT_FORMATS.copy()
         self.completed_downloads = {}
+        self.download_failures = {}
         self.download_list_order = []
         self.completed_selection = None
         self.list_transfer_eta = None
@@ -214,6 +216,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self.thumbnail_cache = {}
         self.thumbnail_pending = set()
         self.tab_preview_titles = {}
+        self._preview_waiting = deque()
+        self._preview_running = set()
         self.verified_credentials = None
         self.verification_thread = None
         self.verification_cancel = threading.Event()
@@ -292,6 +296,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         if value and value * RATE_UNITS[unit][0] < MIN_RATE_BPS:
             self._display_rate_limit(unit)
         self.preferences.setValue('download_rate_bps', self.download_rate_bps)
+        if self.list_view:
+            self.download_status_bar.refresh_rate_limit()
         if self.download_thread is not None:
             self._append_download_detail(
                 'Débit maximal : ' + (f'{value:g} {unit}' if value else 'illimité')
@@ -304,6 +310,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
     def _rate_unit_changed(self, unit):
         self._display_rate_limit(unit)
         self.preferences.setValue('download_rate_unit', unit)
+        if self.list_view:
+            self.download_status_bar.refresh_rate_limit()
 
     @staticmethod
     def _format_snapshot(item):
@@ -356,6 +364,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             saved['partial_path'] = job['partial_path']
         if 'progress' in job:
             saved['progress'] = job['progress']
+        if job.get('paused'):
+            saved['paused'] = True
         return saved
 
     def _save_download_checkpoint(self, *, flush=False):
@@ -392,8 +402,10 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             active=active,
             resume_on_start=bool(active and (self.resume_download_on_start or (
                 self.download_thread is not None and not self.download_pause_requested
-                and not self.subtitle_retry_pending and not self.download_verification_pending))),
+                and (not self.subtitle_retry_pending or active['request'][2] == 'subtitles_retry')
+                and not self.download_verification_pending))),
             waiting=list(waiting.values()),
+            failures=self.download_failures.copy(),
             completed=self.completed_downloads.copy(),
             list_order=list(self.download_list_order),
             completed_selection=self.completed_selection,
@@ -432,7 +444,10 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             tabs.append(tab)
         saved = dict(captured, tabs=tabs,
                      active=self._download_job_snapshot(captured['active']) if captured['active'] else None,
-                     waiting=[self._download_job_snapshot(job) for job in captured['waiting']])
+                     waiting=[self._download_job_snapshot(job) for job in captured['waiting']],
+                     failures={url: dict(failure, job=self._download_job_snapshot(failure['job'])
+                                         if failure['job'] else None)
+                               for url, failure in captured['failures'].items()})
         settings.setValue('download_checkpoint', json.dumps(saved, ensure_ascii=False))
         settings.sync()
 
@@ -491,6 +506,9 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             return
 
         self._restore_completed_downloads(saved)
+        if active and active.get('paused'):
+            waiting.insert(0, active)
+            active = None
         active_url = active['request'][0] if active else None
         self.queued_downloads = {job['request'][0]: job for job in waiting if job['request'][0] != active_url}
         jobs = {active_url: active} if active else {}
@@ -520,6 +538,15 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                 self.tab_analysis_data[(url, self.access_var.get())] = data
 
         urls.extend(url for url in jobs if url not in urls)
+        failures = saved.get('failures')
+        if isinstance(failures, dict):
+            for url in urls:
+                failure = failures.get(url)
+                if not isinstance(failure, dict) or url in jobs or not isinstance(failure.get('error'), str):
+                    continue
+                job = self._read_download_job_snapshot(failure.get('job'))
+                self.download_failures[url] = dict(
+                    error=failure['error'], job=job if job and job['request'][0] == url else None)
         if not urls:
             self._render_download_queue()
             return
@@ -545,8 +572,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         # Analyze only tabs without a reusable catalog after the dependency checks.
         self.queue_analysis_waiting = [
             url for url in dict.fromkeys([selected, *urls])
-            if (url, self.access_var.get()) not in self.tab_analysis_data
-            and not jobs.get(url, {}).get('partial_path')
+            if url not in self.completed_downloads and (url, self.access_var.get()) not in self.tab_analysis_data
+            and not (jobs.get(url) or self.download_failures.get(url, {}).get('job') or {}).get('partial_path')
         ]
         self._show_queue_tab(selected)
 
@@ -559,6 +586,12 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                         or not isinstance(record.get('paths'), list)
                         or not isinstance(record.get('data'), dict)):
                     continue
+                if 'size_bytes' not in record:
+                    size = re.fullmatch(r'(?:≈ )?([0-9]+(?:\.[0-9]+)?) (o|Ko|Mo|Go|To)(?: \+ sous-titres)?',
+                                        str(record.get('size') or ''))
+                    if size:
+                        magnitude, unit = size.groups()
+                        record['size_bytes'] = round(float(magnitude) * 1024 ** ('o', 'Ko', 'Mo', 'Go', 'To').index(unit))
                 self.completed_downloads[url] = record
         order = saved.get('list_order')
         if isinstance(order, list):
@@ -774,11 +807,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             getattr(self, name + '_var').set(state[name])
         self.selected_audio_language_labels = list(state['audio_languages'])
         self._sync_audio_options(choose=True)
-        self._refresh_resolution_labels(preferred_height=self._selected_height())
-        for index, fmt in enumerate(self.video_display_formats):
-            if str(fmt.get('format_id')) == state['video_id']:
-                self.resolution_combo.current(index)
-                break
+        self._refresh_resolution_labels(preferred_height=self._selected_height(),
+                                        preferred_format_id=state['video_id'])
         self._set_selected_subtitles(state['subtitles'], refresh=False)
         self.keyframe_times = list(state['keyframes'])
         self.keyframe_index_codec = state['index_codec']
@@ -812,8 +842,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         selected = self.queue_view_url if self.queue_view_url in urls else self.active_queue_url
         if selected not in urls:
             selected = urls[0] if urls else None
-        show_identity = not (self.list_view and self.completed_selection)
-        if selected is None and show_identity:
+        if selected is None:
             self._set_selected_video_identity('', '', '', {}, None)
         previous_index = tabs.currentIndex()
         previous_tabs = [tabs.tabData(index) for index in range(tabs.count())]
@@ -846,8 +875,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             analyzing = False
             if url == self.active_queue_url and self._transfer_busy():
                 job = self.active_download_job
-                if not self.list_view or not tab_data:
-                    tab_data = self.active_download_data or tab_data
+                tab_data = self.active_download_data or tab_data
                 if self.download_verification_pending:
                     state = "Vérification"
                 elif self.subtitle_retry_pending:
@@ -856,6 +884,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                     state = "Téléchargement"
             elif job:
                 state = f"Programmé n°{positions[url]}"
+            elif url in self.download_failures:
+                state = "Téléchargement échoué"
             elif url in analyzing_urls:
                 state = "Analyse en cours"
                 analyzing = True
@@ -870,7 +900,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             video_id = str(tab_data.get('id') or youtube_video_id(url))
             job_title = (job or {}).get('title')
             analysis_title = tab_data.get('title')
-            title = analysis_title if self.list_view and analysis_title else job_title or analysis_title
+            title = job_title or analysis_title
             title = str(title or '').strip()
             preview_key = (video_id, bool(tab_data))
             if video_id and preview_key != previous_previews.get(url):
@@ -881,20 +911,18 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             tab_label = (message('%1 · %2', title, message(state)) if title else
                          message('%1 · %2', message(state), self._compact_queue_url(url)))
             bind_text(tabs, 'setAccessibleTabName', index, tab_label)
-            bind_text(tabs, 'setTabToolTip', index, message('%1\n%2\n%3', title or url, message(state), url))
+            error = self.download_failures.get(url, {}).get('error')
+            tooltip = message('%1\n%2\n%3', title or url, message(state), url)
+            bind_text(tabs, 'setTabToolTip', index,
+                      message('%1\n\n%2', tooltip, message(error)) if error else tooltip)
             self._set_video_tab_preview(
                 index, title or url, state, self.thumbnail_cache.get(video_id),
                 analyzing=analyzing, downloading=state == 'Téléchargement')
-            if url == selected and show_identity:
-                feedback = self._list_reanalysis_status(url) if self.list_view else ''
+            if url == selected:
                 self._set_selected_video_identity(
-                    url, title or 'Vidéo en cours d’identification…', ' · '.join(filter(None, (state, feedback))),
+                    url, title or 'Vidéo en cours d’identification…', state,
                     tab_data, self.thumbnail_cache.get(video_id), placeholder=not title)
-                identity = (url, title, state, self.url_var.get().strip())
-                if identity != getattr(self, '_logged_video_identity', None):
-                    self._logged_video_identity = identity
-                    log_event('ui.selection', video_id=video_id, selected_url=url,
-                              title=title, state=state, displayed_url=identity[-1])
+                self._log_video_identity(url, video_id, title, state)
         if tabs.count():
             tabs.setCurrentIndex(urls.index(selected) if selected in urls else 0)
         tabs.blockSignals(False)
@@ -902,6 +930,13 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             self.video_tab_strip.refresh()
         elif tabs.currentIndex() != previous_index:
             self.video_tab_strip.reveal_tab(tabs.currentIndex())
+
+    def _log_video_identity(self, url, video_id, title, state):
+        identity = (url, title, state, self.url_var.get().strip())
+        if identity != getattr(self, '_logged_video_identity', None):
+            self._logged_video_identity = identity
+            log_event('ui.selection', video_id=video_id, selected_url=url,
+                      title=title, state=state, displayed_url=identity[-1])
 
     def _video_tab_urls(self):
         open_urls = ([self.active_queue_url] if self.active_queue_url else []) + self.pending_urls
@@ -931,7 +966,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self._save_download_checkpoint()
 
     def _prioritize_list_download(self, url):
-        if url not in self.queued_downloads or not self._can_prioritize_download():
+        if url not in self._runnable_download_urls() or not self._can_prioritize_download():
             return
         order = self.download_list_order
         target = min(order.index(self.active_queue_url), order.index(next(iter(self.queued_downloads))))
@@ -942,6 +977,133 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         else:
             self._pause_download()
 
+    def _runnable_download_urls(self):
+        return (url for url, job in self.queued_downloads.items() if not job.get('paused'))
+
+    def _list_transfer_actions(self, urls):
+        """Return the pausable URLs, whether Start is available, and stoppable URLs."""
+        active = self.active_download_job if self.active_queue_url in urls else None
+        pause, stop = [], []
+        resume = bool(active and self.download_retry_pending)
+        for url in urls:
+            if active and url == self.active_queue_url:
+                # The worker also signals cancellation while it is pausing.
+                # Stop must still be able to supersede that pending pause.
+                if self.cancel_requested and not self.download_pause_requested:
+                    continue
+                if not (active.get('paused') or self.download_pause_requested or self.download_retry_pending):
+                    pause.append(url)
+            elif job := self.queued_downloads.get(url):
+                if job.get('paused'):
+                    resume = True
+                else:
+                    pause.append(url)
+            else:
+                continue
+            stop.append(url)
+        if active and (self.download_pause_requested or self.cancel_requested):
+            resume = False
+        elif not resume:
+            resume = any(self.download_table.analyzed_data(url) for url in urls)
+        return tuple(pause), resume, tuple(stop)
+
+    def _pause_list_downloads(self, urls):
+        urls, _, _ = self._list_transfer_actions(urls)
+        if not urls:
+            return
+        if self.priority_download_url in urls:
+            self.priority_download_url = None
+        for url in urls:
+            if (job := self.queued_downloads.get(url)) and not job.get('paused'):
+                self.queued_downloads[url] = dict(job, paused=True)
+        active = self.active_download_job if self.active_queue_url in urls else None
+        if active and not self.cancel_requested and not active.get('paused'):
+            self.priority_download_url = None
+            self.active_download_job = dict(active, paused=True)
+            if self.download_thread is not None:
+                self._pause_download(keep_in_queue=True)
+            else:
+                self._cancel_queued_verification()
+                self._park_paused_download()
+        self._save_download_checkpoint()
+        self._render_download_queue()
+
+    def _park_paused_download(self):
+        job = self.active_download_job
+        progress = 0.0 if self._download_restarts_clip(job) else self.download_progress_value
+        self.queued_downloads[job['request'][0]] = dict(job, paused=True, progress=progress)
+        self._finish_active_queue_item(keep_tab=True)
+        self._render_download_queue()
+        self._update_download_button_state()
+
+    def _resume_list_downloads(self, urls, *, include_analyzed=False):
+        if self.dependency_busy or self.dependency_blocked:
+            self._show_dependencies()
+            return
+        starting = include_analyzed and any(self.download_table.analyzed_data(url) for url in urls)
+        if starting and not self._queue_analyzed_selection(urls):
+            return
+        resumed_waiting = False
+        for url in urls:
+            if (job := self.queued_downloads.get(url)) and job.get('paused'):
+                self.queued_downloads[url] = dict(job, paused=False)
+                resumed_waiting = True
+        if self.download_retry_pending:
+            if self.active_queue_url in urls:
+                self._resume_failed_download()
+            elif resumed_waiting or starting:
+                self._park_paused_download()
+        elif resumed_waiting and not self._transfer_busy():
+            self._activate_next_queued_url(keep_prepared=True, select_tab=False)
+        self._save_download_checkpoint()
+        self._render_download_queue()
+
+    def _cancel_queued_verification(self):
+        if self.download_verification_pending:
+            self.verification_cancel.set()
+            self.verification_resume = None
+            self.download_verification_pending = False
+
+    def _stop_list_downloads(self, urls, *, remove=False):
+        urls = set(urls)
+        active_url = self.active_queue_url if self.active_download_job and self.active_queue_url in urls else None
+        for url in urls:
+            self.queued_downloads.pop(url, None)
+        if self.priority_download_url in urls or active_url:
+            self.priority_download_url = None
+        if remove:
+            removed = urls - {active_url}
+            self.pending_urls = [url for url in self.pending_urls if url not in removed]
+            if self.active_queue_url in removed:
+                self.active_queue_url = self.pending_urls.pop(0) if self.pending_urls else None
+            if self.queue_view_url in removed:
+                self.queue_view_url = None
+                if self.active_queue_url:
+                    self._show_queue_tab(self.active_queue_url)
+                else:
+                    self.url_var.set('')
+                    self.analysis_data = None
+            self._forget_video_tabs(removed)
+        if active_url:
+            if remove:
+                self.closing_transfer_tab_url = active_url
+            if self.download_thread is not None:
+                if self.download_pause_requested:
+                    # The interrupt has already been sent. Do not park the job
+                    # when the worker acknowledges it.
+                    self.download_pause_requested = False
+                    self.cancel_requested = True
+                elif not self.cancel_requested:
+                    self._cancel_download()
+            else:
+                self._cancel_queued_verification()
+                self.failed_subtitle_request = None
+                self._set_subtitle_retry_available(False)
+                self._finish_active_queue_item(keep_tab=not remove)
+        self._save_download_checkpoint()
+        self._render_download_queue()
+        self._update_download_button_state()
+
     def _render_download_queue(self, *, selected_download=None):
         if not hasattr(self, "queue_tabs"):
             return
@@ -949,7 +1111,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         urls = self._video_tab_urls()
         if self.list_view:
             self._sync_download_list_order(urls)
-        self._render_video_tabs(urls)
+        else:
+            self._render_video_tabs(urls)
         url = self.url_var.get().strip()
         self.retry_analysis_action.setEnabled(
             self._can_reanalyze_list_video(self.completed_selection or url) if self.list_view else
@@ -963,6 +1126,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self.cancel_button.setVisible(self.download_thread is not None)
         if self.list_view:
             self.download_table.refresh(self.download_list_order)
+            self.download_status_bar.refresh()
             self._update_transfer_visibility()
         else:
             self._render_scheduled_downloads(selected_download)
@@ -1036,7 +1200,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             ]
         else:
             parts = [{'video': 'Vidéo et audio', 'video_only': 'Vidéo seule',
-                      'audio': 'Audio seul', 'subtitles': 'SRT uniquement'}[mode]]
+                      'audio': 'Audio seul', 'subtitles': 'SRT uniquement',
+                      'subtitles_retry': 'SRT uniquement'}[mode]]
             if video:
                 parts.append(f'{video.get("height") or "?"}p · {codec_name(video.get("vcodec"))}')
             if audios:
@@ -1075,6 +1240,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
 
     def _remove_scheduled_download(self, url):
         self.queued_downloads.pop(url, None)
+        if url in self.completed_downloads and url in self.pending_urls:
+            self.pending_urls.remove(url)
         self._save_download_checkpoint()
         self._render_download_queue()
         self._update_download_button_state()
@@ -1085,7 +1252,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             return
         index = urls.index(url)
         destination = index + delta
-        if destination == -1 and self._can_prioritize_download():
+        if destination == -1 and url in self._runnable_download_urls() and self._can_prioritize_download():
             self.priority_download_url = url
             if self.download_retry_pending:
                 self._start_priority_download()
@@ -1132,6 +1299,10 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         url = str(url or "").strip()
         if not url:
             return
+        if self.list_view and url in self.completed_downloads:
+            self.completed_selection = url
+            self._render_download_queue()
+            return
         visible_url = self.url_var.get().strip()
         self._save_tab_settings()
         if visible_url != url:
@@ -1165,7 +1336,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         if data is None and cached:
             data = cached[1]
         job = self.active_download_job if url == self.active_queue_url else None
-        job = job or self.queued_downloads.get(url)
+        job = job or self.queued_downloads.get(url) or self.download_failures.get(url, {}).get('job')
         partial_job = job and job.get('partial_path')
         if data is not None and visible_url == url and self.analysis_data is data:
             self._render_download_queue()
@@ -1217,7 +1388,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         else:
             return
         self.queued_downloads.pop(url, None)
-        self._forget_video_tab(url)
+        self._forget_video_tabs({url})
         if self.queue_view_url == url:
             if self.active_queue_url:
                 self._show_queue_tab(self.active_queue_url)
@@ -1228,14 +1399,19 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self._render_download_queue()
         self._save_download_checkpoint()
 
-    def _forget_video_tab(self, url):
-        self.tab_analysis_data = {key: data for key, data in self.tab_analysis_data.items() if key[0] != url}
-        self.queue_analysis_waiting = [queued for queued in self.queue_analysis_waiting if queued != url]
-        self.queue_analysis_errors.pop(url, None)
-        self.queue_reanalysis_waiting.discard(url)
-        self.queue_reanalysis_failed.discard(url)
-        self.queue_tab_settings.pop(url, None)
-        if url == self.queue_analysis_url and self.queue_analysis_orchestrator is not None:
+    def _forget_video_tabs(self, urls):
+        for url in urls:
+            self.download_failures.pop(url, None)
+            self.completed_downloads.pop(url, None)
+            self.queue_analysis_errors.pop(url, None)
+            self.queue_tab_settings.pop(url, None)
+        if self.completed_selection in urls:
+            self.completed_selection = None
+        self.tab_analysis_data = {key: data for key, data in self.tab_analysis_data.items() if key[0] not in urls}
+        self.queue_analysis_waiting = [queued for queued in self.queue_analysis_waiting if queued not in urls]
+        self.queue_reanalysis_waiting.difference_update(urls)
+        self.queue_reanalysis_failed.difference_update(urls)
+        if self.queue_analysis_url in urls and self.queue_analysis_orchestrator is not None:
             self.queue_analysis_orchestrator.cancel()
 
     def _remove_selected_download_from_queue(self):
@@ -1262,7 +1438,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         if partial.suffix.lower() != '.part' or not partial.is_file():
             messagebox.showerror(APP_TITLE, 'Le fichier partiel est introuvable.')
             return
-        jobs = [self.active_download_job, *self.queued_downloads.values()]
+        jobs = [self.active_download_job, *self.queued_downloads.values(),
+                *(failure['job'] for failure in self.download_failures.values())]
         matches = [job for job in jobs if job and (
             Path(job['partial_path']) == partial if job.get('partial_path')
             else matches_saved_download(partial, job))]
@@ -1270,6 +1447,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             job = matches[0]
             if job is self.active_download_job and self.download_retry_pending:
                 self._resume_failed_download()
+            elif job['request'][0] in self.download_failures:
+                self._retry_download(job['request'][0])
             else:
                 self._show_queue_tab(job['request'][0])
             return
@@ -1473,29 +1652,39 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
 
     def _continue_tab_analyses(self):
         """Keep one analysis running until every pending tab has an outcome."""
+        waiting = set(self.queue_analysis_waiting)
+        access = self.access_var.get()
         for url in self.pending_urls:
-            key = (url, self.access_var.get())
+            if url in self.completed_downloads:
+                continue
+            key = (url, access)
             cached = self.analysis_cache.get(key)
-            scheduled = self.queued_downloads.get(url)
+            scheduled = self.queued_downloads.get(url) or self.download_failures.get(url, {}).get('job')
             if scheduled and scheduled.get('partial_path'):
                 continue
             if (url == self.active_analysis_key_url() or url == self.queue_analysis_url
-                    or url in self.queue_analysis_waiting or url in self.queue_analysis_errors
-                    or key in self.queue_analysis_completed or cached):
+                    or url in waiting or url in self.queue_analysis_errors
+                    or key in self.tab_analysis_data or key in self.queue_analysis_completed or cached):
                 continue
             self.queue_analysis_waiting.append(url)
+            waiting.add(url)
         self._start_next_queue_analysis()
+
+    def _start_queued_downloads(self):
+        # An idle callback can run after Pause all / Stop all. This is a
+        # queue start, not a completion that should retire the current link.
+        if any(self._runnable_download_urls()):
+            self._activate_next_queued_url(keep_prepared=self.list_view)
 
     def _activate_next_queued_url(self, *, keep_prepared=False, select_tab=True):
         if self._transfer_busy() or self.verification_thread is not None:
             return
         if self.list_view:
             self._sync_download_list_order()
-        if self.queued_downloads:
-            url = next(iter(self.queued_downloads))
+        if url := next(self._runnable_download_urls(), None):
             job = self.queued_downloads.pop(url)
             self.queue_tab_settings[url] = job['settings']
-            if select_tab and not job.get('partial_path'):
+            if select_tab and not job.get('partial_path') and job['request'][2] != 'subtitles_retry':
                 self._show_queue_tab(url)
             if not keep_prepared:
                 self.active_queue_url = None
@@ -1531,8 +1720,10 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self.url_var.set(url)
         self._save_download_checkpoint()
 
-    def _finish_active_queue_item(self, *, keep_tab=False, succeeded=False, partial=False,
+    def _finish_active_queue_item(self, *, keep_tab=False, succeeded=False, partial=False, failed=False,
                                   keep_selection=False):
+        if self._retrying_completed_subtitles():
+            keep_tab = False
         self.download_retry_pending = False
         self.resume_download_on_start = False
         self.download_verification_pending = False
@@ -1546,7 +1737,13 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self.active_download_job = None
         self._save_download_checkpoint()
         if self.closing_transfer_tab_url:
-            self._forget_video_tab(self.closing_transfer_tab_url)
+            url = self.closing_transfer_tab_url
+            self._forget_video_tabs({url})
+            if self.active_queue_url == url:
+                self.active_queue_url = None
+            if self.queue_view_url == url:
+                self.queue_view_url = None
+            self.pending_urls = [pending for pending in self.pending_urls if pending != url]
             self._activate_next_queued_url()
             self.closing_transfer_tab_url = None
             return
@@ -1556,11 +1753,40 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                     (self.list_view and self.queue_view_url in self.pending_urls)
                     or (keep_selection and self.queue_view_url == completed[0]))
                 self._activate_next_queued_url(keep_prepared=keep_tab, select_tab=not preserve_view)
-                if succeeded and self._can_shutdown_after_downloads(completed):
+                if (succeeded or partial or failed) and self._can_shutdown_after_downloads(completed):
                     self._show_shutdown_countdown(completed)
         self.after_idle(advance)
 
     def _remember_completed_download(self, job, *, partial=False):
+        url = job['request'][0]
+        record = self.completed_downloads.get(url) if self._retrying_completed_subtitles() else None
+        paths = list(dict.fromkeys([*(record['paths'] if record else ()), *self.download_results]))
+        total_size = 0
+        for path in self.download_results:
+            try:
+                total_size += os.path.getsize(path)
+            except OSError:
+                continue
+        if record:
+            record = dict(record, paths=paths, partial=partial,
+                          size_bytes=total_size or record.get('size_bytes'),
+                          size=human_size(total_size) if total_size else record.get('size'))
+        else:
+            record = self._completed_download_record(job, paths, total_size, partial)
+        if partial:
+            retry = self.failed_subtitle_request or job['request']
+            record['missing_subtitles'] = list(filter(None, (retry[4] or '').split(',')))
+            record['subtitle_clip'] = retry[6]
+            record['subtitle_error'] = diagnostic_log(self.failed_subtitle_error)
+        else:
+            record.pop('missing_subtitles', None)
+            record.pop('subtitle_clip', None)
+            record.pop('subtitle_error', None)
+        self.completed_downloads[url] = record
+        if self.list_view and self.download_table.selected_url() == url:
+            self.completed_selection = url
+
+    def _completed_download_record(self, job, paths, total_size, partial):
         url = job['request'][0]
         data = self._analysis_snapshot(self.active_download_data or job['data'] or {})
         data['title'] = job['title'] or data.get('title') or url
@@ -1571,25 +1797,59 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         format_ids = [str(fmt['format_id']) for fmt in (
             selection.get('video'), *(selection.get('audios') or [selection.get('audio')]))
             if fmt and fmt.get('format_id') is not None]
-        total_size = 0
-        for path in self.download_results:
-            try:
-                total_size += os.path.getsize(path)
-            except OSError:
-                continue
-        self.completed_downloads[url] = {
+        return {
             'folder': self.download_result_folder or job['request'][1],
-            'paths': list(self.download_results),
+            'paths': paths,
             'data': data,
             'formats': format_ids,
             'subtitles': (job['request'][4] or '').split(','),
             'summary': self._queued_download_summary(job, detailed=True),
             'size': human_size(total_size) if total_size else self._list_job_size(job),
+            'size_bytes': total_size or self._list_job_size_bytes(job),
             'partial': partial,
             'mode': job['request'][2],
         }
-        if self.list_view and self.download_table.selected_url() == url:
-            self.completed_selection = url
+
+    def _completed_subtitle_retry_request(self, url):
+        record = self.completed_downloads.get(url)
+        if not record or not record.get('partial'):
+            return None
+        languages = record.get('missing_subtitles', record.get('subtitles', []))
+        if not isinstance(languages, (tuple, list)):
+            return None
+        codes = ','.join(dict.fromkeys(code for code in languages if isinstance(code, str) and code))
+        if not codes:
+            return None
+        clip = record.get('subtitle_clip')
+        if 'subtitle_clip' not in record:
+            # Older checkpoints recorded clip boundaries in the saved French summary.
+            match = re.search(r'^Extrait : (.+) → (.+)$', str(record.get('summary') or ''), re.MULTILINE)
+            if match:
+                start, end = match.groups()
+                try:
+                    clip = (parse_timecode(start), None if end == 'fin' else parse_timecode(end))
+                except ValueError:
+                    return None
+        return url, record['folder'], 'subtitles_retry', '', codes, None, tuple(clip) if clip else None
+
+    def _retry_completed_subtitles(self, url):
+        request = self._completed_subtitle_retry_request(url)
+        if (not request or url in self.queued_downloads
+                or (self._current_download_url() == url and self._transfer_busy())):
+            return
+        if self.dependency_busy or self.dependency_blocked:
+            self._show_dependencies()
+            return
+        record = self.completed_downloads[url]
+        data = record['data']
+        if url != self.active_queue_url and url not in self.pending_urls:
+            self.pending_urls.append(url)
+        self._queue_or_launch_job({
+            'request': request, 'title': data.get('title') or url, 'data': data,
+            'tracks': tuple(data.get('_saved_subtitle_tracks') or ()),
+            'selection': {'format': '', 'video': None, 'audio': None},
+            'settings': {**self.default_tab_settings, 'folder': record['folder']},
+        })
 
     def _with_video_identity(self, saved, analyzed):
         identity = {key: analyzed[key] for key in ('id', 'title', 'duration') if analyzed.get(key) is not None}
@@ -1598,6 +1858,44 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
     def _list_job_size(self, job):
         _, _, mode, _, subtitles, _, clip = job['request']
         return self._list_size(job['selection'], mode, (job['data'] or {}).get('duration'), clip, bool(subtitles))
+
+    @staticmethod
+    def _list_job_size_bytes(job):
+        _, _, mode, _, _, _, clip = job['request']
+        return estimated_download_size(job['selection'], mode, (job['data'] or {}).get('duration'), clip)
+
+    def _list_download_totals(self):
+        active = self.active_download_job
+        queued = self.queued_downloads
+        sizes = {url: self._list_job_size_bytes(job) for url, job in queued.items()}
+        active_size = self._list_job_size_bytes(active) if active else None
+        totals = {url: record.get('size_bytes') for url, record in self.completed_downloads.items()}
+        for url, size in sizes.items():
+            if size is not None or url not in totals:
+                totals[url] = size
+        if active and not self.cancel_requested and (active_size is not None or self.active_queue_url not in totals):
+            totals[self.active_queue_url] = active_size
+        known = [size for size in totals.values() if isinstance(size, (int, float)) and size > 0]
+        speed = None
+        eta = None
+        if self.download_thread is not None and not (self.download_pause_requested or self.cancel_requested):
+            speed = self.list_transfer_speed
+            pending = [(queued[url], sizes[url]) for url in self._runnable_download_urls()]
+            if speed and all(size is not None for _, size in pending):
+                remaining = self.list_transfer_eta
+                if remaining is None and active_size is not None:
+                    remaining = active_size * (1 - self.download_progress_value / 100) / speed
+                if remaining is not None:
+                    remaining_bytes = 0
+                    for job, size in pending:
+                        progress = job.get('progress')
+                        if isinstance(progress, (int, float)) and 0 <= progress <= 100:
+                            size *= 1 - progress / 100
+                        remaining_bytes += size
+                    eta = remaining + remaining_bytes / speed
+            elif not pending:
+                eta = self.list_transfer_eta
+        return speed, sum(known), len(known) < len(totals), eta
 
     @staticmethod
     def _list_size(selection, mode, duration, clip, subtitles):
@@ -1619,11 +1917,13 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         if not isinstance(values, dict):
             values = {}
         container, video, audio = (values.get(key) for key in ('container', 'video', 'audio'))
+        video_codec = values.get('video_codec')
         subtitles = values.get('subtitles')
         language_choices = ('original', *LANGUAGE_NAMES)
         return {
             'container': container if container in ('Auto', 'MP4', 'MKV', 'WebM', 'M4A', 'MKA') else 'Auto',
             'video': video if video in ('auto', 'off', '360', '480', '720', '1080', '1440', '2160', '4320') else 'auto',
+            'video_codec': video_codec if video_codec in tuple(VIDEO_CODEC_CHOICES) else 'auto',
             'audio': audio if audio in ('off', *language_choices) else 'original',
             'subtitles': list(dict.fromkeys(code for code in subtitles if code in language_choices))
             if isinstance(subtitles, list) else [],
@@ -1640,6 +1940,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self.download_defaults = self._normalize_format_defaults(values)
         self.preferences.setValue('format_defaults', json.dumps(self.download_defaults))
         self.preferences.sync()
+        if self.list_view:
+            self.download_status_bar.refresh_defaults()
 
     @staticmethod
     def _default_media_mode(defaults, has_audio):
@@ -1660,24 +1962,19 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         container = defaults['container']
         if container not in self._mode_containers(mode):
             container = 'Auto'
-        video = None
-        if mode in ('video', 'video_only'):
-            height = f"{defaults['video']}p" if defaults['video'].isdecimal() else ''
-            options = video_options(catalog.videos_by_height, mode, container, automatic, height, None, 'H.264')
-            video = max(options.formats, key=lambda fmt: (fmt.get('acodec') == 'none', codec_rank(fmt)), default=None)
         audios = []
         if mode in ('video', 'audio'):
-            options = audio_options(catalog.audio_formats, mode, container, automatic, original)
-            if options:
-                preferred = self._preferred_audio_format(
-                    fmt for fmt in options if language_base(fmt.get('language')) == defaults['audio'])
-                choice = preferred or options[0]
-                codec = codec_name(choice.get('acodec'))
-                language = self._audio_label_for_language(choice, original)
-                rate = self._audio_rate_label(choice)
-                audios = [self._preferred_audio_format(fmt for fmt in options if (
-                    codec_name(fmt.get('acodec')) == codec and self._audio_rate_label(fmt) == rate
-                    and self._audio_label_for_language(fmt, original) == language))]
+            compatible = audio_options(catalog.audio_formats, mode, container, False, original)
+            if compatible:
+                ordered = audio_options(compatible, mode, container, True, original) if automatic else compatible
+                audios = [self._list_default_audio(compatible, ordered, defaults['audio'], original)]
+        video = None
+        if mode in ('video', 'video_only'):
+            height = int(defaults['video']) if defaults['video'].isdecimal() else None
+            codec = defaults.get('video_codec', 'auto')
+            video = default_video_format(catalog.videos_by_height, mode, container, automatic and codec == 'auto',
+                                         height, codec, duration=data.get('duration'),
+                                         separate_audio=bool(audios))
         subtitles = []
         if defaults['subtitles'] and mode != 'audio':
             tracks = data.get('_saved_subtitle_tracks')
@@ -1686,24 +1983,43 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             subtitles = self._list_default_subtitle_codes(defaults['subtitles'], tracks=tracks)
         return mode, video, audios, subtitles
 
+    def _list_default_audio(self, compatible, ordered, requested, original):
+        def is_original(fmt):
+            role = audio_content_type(fmt)
+            return role == 'original' or bool(
+                original and language_base(fmt.get('language')) == language_base(original)
+                and role not in ('dubbed', 'dubbed-auto', 'descriptive'))
+
+        preferred = self._preferred_audio_format(
+            fmt for fmt in compatible if language_base(fmt.get('language')) == requested)
+        candidates = [*ordered, *compatible]
+        choice = (preferred or next((fmt for fmt in candidates if is_original(fmt)), None)
+                  or next((fmt for fmt in candidates
+                           if audio_content_type(fmt) not in ('descriptive', 'dubbed-auto')), None)
+                  or candidates[0])
+        codec = codec_name(choice.get('acodec'))
+        language = self._audio_label_for_language(choice, original)
+        rate = self._audio_rate_label(choice)
+        return self._preferred_audio_format(fmt for fmt in compatible if (
+            codec_name(fmt.get('acodec')) == codec and self._audio_rate_label(fmt) == rate
+            and self._audio_label_for_language(fmt, original) == language))
+
     def _apply_format_defaults(self, values):
         defaults = self._normalize_format_defaults(values)
         mode, video, audios, subtitles = self._list_default_streams(self.analysis_data, defaults)
         container = defaults['container']
-        self.settings_var.set('auto' if self._default_automatic_settings(defaults) else 'manual')
+        automatic = (self._default_automatic_settings(defaults)
+                     and (video is None or defaults['video_codec'] == 'auto')
+                     and (not audios or codec_name(audios[0].get('acodec')) == 'AAC'))
+        self.settings_var.set('auto' if automatic else 'manual')
         self.mode_var.set(mode)
         self._mode_changed()
-        if container in self.container_combo['values'] and container != 'Auto':
-            self.container_var.set(container)
+        self.container_var.set(container if container in self.container_combo['values'] else 'Auto')
         if video:
             height, fps = video['height'], video.get('fps')
             self.height_var.set(f'{height}p · {fps:g} i/s' if fps else f'{height}p · cadence inconnue')
             self.codec_var.set(codec_name(video.get('vcodec')))
-        self._refresh_resolution_choices()
-        if video:
-            index = next((i for i, fmt in enumerate(self.video_display_formats) if fmt == video), None)
-            if index is not None:
-                self.resolution_combo.current(index)
+        self._refresh_resolution_choices(preferred_format_id=str(video['format_id']) if video else None)
         if audios:
             audio = audios[0]
             label = self._audio_language_label(audio)
@@ -1809,7 +2125,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             return set()
         mode = self.mode_var.get()
         container = self.container_var.get()
-        video = self._selected_video() if mode == 'video' else None
+        video = self._selected_video() if mode in ('video', 'video_only') else None
         key = (id(self.analysis_data), mode, container, (video or {}).get('format_id'))
         cached = getattr(self, '_list_stream_options', None)
         if cached and cached[0] == key:
@@ -1822,6 +2138,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                     label = f'{height}p · {fps:g} i/s' if fps else f'{height}p · cadence inconnue'
                     plan = video_options({height: formats}, mode, container, False, label, height, codec)
                     options.update(('video', str(fmt['format_id'])) for fmt in plan.formats if fmt.get('format_id'))
+            if video and video.get('format_id'):
+                options.add(('video', str(video['format_id'])))
         video_has_audio = video and video.get('acodec') not in (None, 'none')
         if mode in ('video', 'audio') and (not video_has_audio or self._list_video_without_audio(video)):
             grouped = {}
@@ -1867,11 +2185,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         height, fps = fmt['height'], fmt.get('fps')
         self.height_var.set(f'{height}p · {fps:g} i/s' if fps else f'{height}p · cadence inconnue')
         self.codec_var.set(codec_name(fmt.get('vcodec')))
-        self._refresh_resolution_choices()
-        for index, option in enumerate(self.video_display_formats):
-            if option['format_id'] == fmt['format_id']:
-                self.resolution_combo.current(index)
-                break
+        self._refresh_resolution_choices(preferred_format_id=str(fmt['format_id']))
 
     def _list_video_without_audio(self, video):
         height = int(video['height'])
@@ -2026,11 +2340,11 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             self.status_var.set("Vérifiez les composants dans la section Dépendances.")
             if self.dependency_blocked:
                 self._set_analysis_indicator(False)
-                self._render_video_tabs(self._video_tab_urls())
+                self._render_download_queue()
             return
         if not self.ytdlp:
             self._set_analysis_indicator(False)
-            self._render_video_tabs(self._video_tab_urls())
+            self._render_download_queue()
             return
 
         url = self.url_var.get().strip()
@@ -2282,9 +2596,10 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                     title = data["title"].strip() or None
             except (OSError, ValueError, HTTPException):
                 pass
-            self.events.put(("tab_preview_title", video_id, title))
+            finally:
+                self.events.put(("tab_preview_title", video_id, title))
 
-        threading.Thread(target=fetch, daemon=True).start()
+        self._queue_preview_fetch('tab_preview_title', video_id, fetch)
 
     def _request_thumbnail(self, video_id):
         if video_id in self.thumbnail_cache or video_id in self.thumbnail_pending:
@@ -2301,16 +2616,33 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                     content = image
             except (OSError, ValueError, HTTPException):
                 pass
-            self.events.put(("thumbnail", video_id, content))
+            finally:
+                self.events.put(("thumbnail", video_id, content))
 
-        threading.Thread(target=fetch_image, daemon=True).start()
+        self._queue_preview_fetch('thumbnail', video_id, fetch_image)
+
+    def _queue_preview_fetch(self, kind, video_id, fetch):
+        self._preview_waiting.append((kind, video_id, fetch))
+        self._start_preview_fetches()
+
+    def _start_preview_fetches(self):
+        # Restoring a session can otherwise start two threads per link at once.
+        while self._preview_waiting and len(self._preview_running) < 6:
+            kind, video_id, fetch = self._preview_waiting.popleft()
+            self._preview_running.add((kind, video_id))
+            threading.Thread(target=fetch, daemon=True).start()
 
     def _remember_tab_preview(self, cache, video_id, value):
         cache[video_id] = value
         if len(cache) <= 32:
             return
-        tabs = self.queue_tabs
-        open_ids = {tabs.tabData(index)[1][0] for index in range(tabs.count())}
+        if self.list_view:
+            open_ids = self.download_table.preview_urls
+            if len(cache) <= len(open_ids):
+                return
+        else:
+            tabs = self.queue_tabs
+            open_ids = {tabs.tabData(index)[1][0] for index in range(tabs.count())}
         for cached_id in tuple(cache):
             if cached_id not in open_ids:
                 del cache[cached_id]
@@ -2348,7 +2680,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self._apply_settings_layout()
         self.after_idle(self._fit_window_to_content)
 
-    def _refresh_resolution_choices(self):
+    def _refresh_resolution_choices(self, *, preferred_format_id=None):
         if not self.analysis_data:
             return
 
@@ -2407,7 +2739,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self._sync_audio_options()
 
         if mode != "audio":
-            self._refresh_resolution_labels(preferred_height=current_height)
+            self._refresh_resolution_labels(preferred_height=current_height, preferred_format_id=preferred_format_id)
             self._set_selected_subtitles(self.selected_subtitle_codes, refresh=False)
 
         self._apply_settings_layout()
@@ -2428,15 +2760,17 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             self.keyframe_note = ""
         self._update_clip_index_controls()
 
-    def _refresh_resolution_labels(self, preferred_height=None):
+    def _refresh_resolution_labels(self, preferred_height=None, *, preferred_format_id=None):
         if self.mode_var.get() not in ("video", "video_only"):
             return
         previous = self._selected_video()
+        selected_id = preferred_format_id or (str(previous.get("format_id")) if previous else None)
         audio = self._selected_audio()
         automatic = self.settings_var.get() == "auto"
         plan = video_options(
             self.formats_by_height, self.mode_var.get(), self.container_var.get(),
-            automatic, self.height_var.get(), preferred_height, self.codec_var.get())
+            automatic, self.height_var.get(), preferred_height, self.codec_var.get(),
+            preferred_format_id=selected_id if self.list_view else None)
         self.resolution_profiles = plan.profiles
         self.height_combo["values"] = plan.labels
         self.height_var.set(plan.selected_label)
@@ -2462,7 +2796,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         if not videos:
             self.resolution_var.set("")
             return
-        index = next((i for i, f in enumerate(videos) if previous and f.get("format_id") == previous.get("format_id")), None)
+        index = next((i for i, f in enumerate(videos) if str(f.get("format_id")) == selected_id), None)
         if index is None:
             heights = self.resolution_heights
             height = preferred_height if preferred_height in heights else next((h for h in (720, 1080, 480, 360) if h in heights), heights[-1])
@@ -2545,13 +2879,16 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             requested = self.audio_language_var.get()
             if requested in self._audio_language_choices():
                 labels = (requested,)
-        rate = self.audio_rate_var.get()
+        return self._matching_audio_tracks(self.audio_display_formats, codec, labels, self.audio_rate_var.get(),
+                                           self.original_language)
+
+    def _matching_audio_tracks(self, formats, codec, labels, rate, original_language):
         selected = []
         for label in labels:
             candidates = [
-                item for item in self.audio_display_formats
+                item for item in formats
                 if (not codec or codec_name(item.get("acodec")) == codec)
-                and self._audio_language_label(item) == label]
+                and self._audio_label_for_language(item, original_language) == label]
             exact = [
                 item for item in candidates
                 if self._audio_rate_label(item) == rate]
@@ -2976,6 +3313,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self.verification_thread = None
         self.verification_button.setEnabled(True)
         self._update_download_button_state()
+        if self.queued_downloads and not self._transfer_busy():
+            self.after_idle(self._start_queued_downloads)
 
     def _resume_verified_download(self, request):
         self.download_verification_pending = False
@@ -2988,9 +3327,10 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self._reset_download_log("Connexion à YouTube avec la session vérifiée.")
         bind_text(self.cancel_button, 'setText', "Annuler")
         self.cancel_button.setEnabled(True)
-        self.download_thread = self.orchestrator.download(DownloadRequest(
+        self._start_download_worker(DownloadRequest(
             request[0], request[1], request[2], request[3], request[4],
-            request[5], request[6], self.verified_credentials), validate=False)
+            request[5], request[6], self.verified_credentials,
+            partial_path=(self.active_download_job or {}).get('partial_path')))
         self._save_download_checkpoint()
         self._update_download_button_state()
         self._render_download_queue()
@@ -3008,35 +3348,72 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         if not sel or self._clip_validation_error() or self.keyframe_loading:
             return
 
-        # The folder dialog runs a Qt event loop: the active download can finish
-        # and switch tabs before it returns. Capture the requested tab first.
-        mode = self.mode_var.get()
-        container = self.container_var.get()
-        clip = self._clip_range()
-        subtitle_lang = self._selected_subtitle()
-        data = self.analysis_data
-        tracks = tuple(self.subtitle_tracks)
-        title = self.title_var.get()
-        settings = self._capture_tab_settings()
-        folder = self._request_download_folder()
-        if not folder:
-            return
+        job = self._capture_download_job(url, sel)
+        self._choose_download_folder_and_queue((job,))
 
-        try:
-            os.makedirs(folder, exist_ok=True)
-        except Exception as e:
-            messagebox.showerror(APP_TITLE, f"Impossible de créer le dossier :\n{e}")
-            return
+    def _capture_download_job(self, url, selection):
+        return self._make_download_job(url, self._capture_tab_settings(), selection, self.analysis_data,
+                                       self.subtitle_tracks, self.title_var.get(),
+                                       self._selected_subtitle(), self._clip_range())
 
-        if ("+" in sel["format"] or container != "Auto" or clip) and not self.ffmpeg:
-            messagebox.showerror(
-                APP_TITLE,
-                "FFmpeg est nécessaire pour fusionner les flux ou changer de conteneur.\n\n"
-                "Installez FFmpeg depuis la section Dépendances "
-                "ou ajoute FFmpeg au PATH Windows.",
-            )
-            return
+    def _queue_analyzed_selection(self, urls):
+        if self.dependency_busy or self.dependency_blocked or self.ytdlp is None:
+            self._show_dependencies()
+            return False
 
+        targets = set(urls)
+        jobs = []
+        for url in self.download_list_order:
+            if url not in targets or not (data := self.download_table.analyzed_data(url)):
+                continue
+            job = self._prepare_analyzed_download(url, data)
+            if job is None:
+                messagebox.showerror(APP_TITLE, tr(
+                    'Impossible d’ajouter « %1 » à la file. Vérifiez les flux et les paramètres de l’extrait.',
+                    data.get('title') or url))
+                return False
+            jobs.append(job)
+        return bool(jobs) and self._choose_download_folder_and_queue(jobs, analyzed_only=True)
+
+    def _prepare_analyzed_download(self, url, data):
+        if self._list_can_configure(url):
+            selection = self._selection()
+            if selection and not self._clip_validation_error() and not self.keyframe_loading:
+                return self._capture_download_job(url, selection)
+            return None
+
+        settings = dict(self.queue_tab_settings.get(url, self.default_tab_settings))
+        mode, video, audios, subtitles = self.download_table.selected_streams(url, data, None)
+        container = settings.get('list_defaults', settings)['container']
+        if container not in self._mode_containers(mode):
+            container = 'Auto'
+        original, _, inferred = data.get('_saved_language_info') or original_language_info(data)
+        if audio_ids := settings.get('audio_ids'):
+            order = {format_id: index for index, format_id in enumerate(audio_ids)}
+            audios = sorted(audios, key=lambda fmt: order.get(str(fmt.get('format_id')), len(order)))
+        elif not audios and 'list_defaults' not in settings and mode in ('audio', 'video'):
+            # Checkpoints from the tab view saved audio choices by label and bitrate.
+            catalog = MediaCatalog.from_analysis(data)
+            formats = audio_options(catalog.audio_formats, mode, container, settings['settings'] == 'auto', original)
+            labels = settings['audio_languages'] or (settings['audio_language'],)
+            audios = self._matching_audio_tracks(formats, settings['audio_codec'], labels, settings['audio_rate'], original)
+            settings['audio_ids'] = [str(fmt['format_id']) for fmt in audios]
+        tracks = data.get('_saved_subtitle_tracks')
+        if tracks is None:
+            tracks = subtitle_choices(data, None if inferred else original)
+        selected_subtitles = set(subtitles)
+        subtitle_lang = ','.join(track['code'] for track in tracks if track['code'] in selected_subtitles) or None
+        selection = select_formats(mode, video, audios, subtitle_lang)
+        clip_settings = (settings['settings'], mode, settings['clip_start'], settings['clip_end'], data.get('duration'))
+        if selection is None or clip_validation_error(*clip_settings):
+            return None
+        settings.update(mode=mode, container=container)
+        return self._make_download_job(url, settings, selection, data, tracks, data.get('title') or '',
+                                       subtitle_lang, clip_range(*clip_settings))
+
+    @staticmethod
+    def _make_download_job(url, settings, sel, data, tracks, title, subtitle_lang, clip):
+        mode, container = settings['mode'], settings['container']
         fmt = sel["format"]
 
         # Format IDs belong to the YouTube client used during analysis.  A
@@ -3071,35 +3448,77 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         else:
             merge_format = None
 
-        request = (url, folder, mode, fmt, subtitle_lang, merge_format, clip)
-        settings['folder'] = folder
-        self.queue_tab_settings[url] = settings
-        job = {'request': request, 'selection': sel,
-               'data': data, 'tracks': tracks, 'title': title, 'settings': settings}
-        self._queue_or_launch_job(job)
+        request = (url, settings['folder'], mode, fmt, subtitle_lang, merge_format, clip)
+        return {'request': request, 'selection': sel, 'data': data,
+                'tracks': tuple(tracks), 'title': title, 'settings': settings}
 
-    def _queue_or_launch_job(self, job):
+    def _choose_download_folder_and_queue(self, jobs, *, analyzed_only=False):
+        # The folder dialog runs a Qt event loop. Capture requests before it
+        # opens, then check that the analyzed rows are still available.
+        folder = self._request_download_folder()
+        if not folder:
+            return False
+        if analyzed_only:
+            jobs = [job for job in jobs if self.download_table.analyzed_data(job['request'][0])]
+            if not jobs:
+                return False
+
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except Exception as e:
+            messagebox.showerror(APP_TITLE, f"Impossible de créer le dossier :\n{e}")
+            return False
+
+        if not self.ffmpeg and any(
+                "+" in job['selection']['format'] or job['settings']['container'] != "Auto" or job['request'][6]
+                for job in jobs):
+            messagebox.showerror(
+                APP_TITLE,
+                "FFmpeg est nécessaire pour fusionner les flux ou changer de conteneur.\n\n"
+                "Installez FFmpeg depuis la section Dépendances "
+                "ou ajoute FFmpeg au PATH Windows.",
+            )
+            return False
+
+        ready = []
+        for job in jobs:
+            url, _, *options = job['request']
+            settings = dict(job['settings'], folder=folder)
+            self.queue_tab_settings[url] = settings
+            ready.append(dict(job, request=(url, folder, *options), settings=settings))
+        self._queue_or_launch_job(*ready)
+        return True
+
+    def _queue_or_launch_job(self, job, *additional_jobs):
         if self._shutdown_dialog is not None:
             self._shutdown_dialog.reject()
-        url = job['request'][0]
-        if self.editing_queued_url == url:
-            self.editing_queued_url = None
-        if self._transfer_busy() or self.queued_downloads:
-            self.queued_downloads[url] = job
+        enqueue = bool(additional_jobs or self._transfer_busy() or self.queued_downloads)
+        for pending in (job, *additional_jobs):
+            url = pending['request'][0]
+            self.download_failures.pop(url, None)
+            if self.editing_queued_url == url:
+                self.editing_queued_url = None
+            if enqueue:
+                if self.queued_downloads.get(url, {}).get('paused'):
+                    pending = dict(pending, paused=True)
+                self.queued_downloads[url] = pending
+        if enqueue:
             self._save_download_checkpoint()
-            self._render_download_queue(selected_download=url)
+            self._render_download_queue(selected_download=job['request'][0])
             self._update_download_button_state()
             if not self._transfer_busy():
-                self.after_idle(self._activate_next_queued_url)
+                self.after_idle(self._start_queued_downloads)
             return
-        self._launch_download_request(job)
+        self._launch_download_request(job, progress=job.get('progress', 0.0))
 
     def _launch_download_request(self, job, *, progress=0.0, select_tab=True):
         request = job['request']
         url, folder, mode, fmt, subtitle_lang, merge_format, clip = request
-        self.completed_downloads.pop(url, None)
-        if self.completed_selection == url:
-            self.completed_selection = None
+        subtitle_retry = mode == 'subtitles_retry'
+        if not subtitle_retry:
+            self.completed_downloads.pop(url, None)
+            if self.completed_selection == url:
+                self.completed_selection = None
         sel = job['selection']
         self.active_download_job = job
         self.download_retry_pending = False
@@ -3127,7 +3546,15 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             if self.active_queue_url and self.active_queue_url != url:
                 self.pending_urls.insert(0, self.active_queue_url)
         self.active_queue_url = url
-        if select_tab:
+        if subtitle_retry:
+            if select_tab and self.list_view:
+                self.completed_selection = url
+            self.subtitle_retry_pending = True
+            self.failed_subtitle_request = request
+            self.failed_subtitle_missing = tuple(subtitle_lang.split(','))
+            record = self.completed_downloads.get(url, {})
+            self._show_download_result_actions(self._safe_download_results(record.get('paths', []), folder), folder)
+        elif select_tab:
             self.queue_view_url = url
         partial_path = job.get('partial_path')
         if partial_path:
@@ -3160,9 +3587,9 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         if subtitle_lang:
             self._append_download_detail(
                 f"Sous-titres demandés : {subtitle_lang}.")
-        self.download_thread = self.orchestrator.download(DownloadRequest(
+        self._start_download_worker(DownloadRequest(
             url, folder, mode, fmt, subtitle_lang, merge_format, clip,
-            self._session_requested(), partial_path=partial_path), validate=False)
+            self._session_requested(), partial_path=partial_path))
         self._save_download_checkpoint()
         self._render_download_queue()
         self._update_download_button_state()
@@ -3177,7 +3604,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self.progress_text_var.set("" if progress else "0 o / —")
 
     def _hold_failed_download(self):
-        """Keep the captured request and its partial files until an explicit choice."""
+        """Keep a manually paused request in the active slot."""
         if self.active_download_job is None:
             self._finish_active_queue_item()
             return
@@ -3190,6 +3617,51 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self._render_download_queue()
         self._update_download_button_state()
 
+    def _start_download_worker(self, request):
+        try:
+            self.download_thread = self.orchestrator.download(request, validate=False)
+        except (OSError, RuntimeError, ValueError) as error:
+            self._fail_active_download(str(error))
+
+    def _fail_active_download(self, error, *, formats_refreshed=False):
+        self.download_thread = None
+        self.download_progress.stop()
+        self.download_progress.configure(mode="determinate")
+        self.download_progress.setFormat("%p %")
+        bind_text(self.cancel_button, 'setText', "Annuler")
+        self.cancel_button.setEnabled(False)
+        self.progress_text_var.set("Téléchargement échoué")
+        self._append_download_detail(f"Échec : {error}")
+        if self._retrying_completed_subtitles() or (self.subtitle_retry_pending and self.download_results):
+            self.failed_subtitle_error = error
+            self._finish_active_queue_item(partial=True)
+            return
+        job = self.active_download_job
+        if job:
+            url = job['request'][0]
+            progress = 0.0 if self._download_restarts_clip(job) else self.download_progress_value
+            self.download_failures[url] = {
+                'error': diagnostic_log(readable_error(error)) or 'Téléchargement échoué',
+                'job': None if formats_refreshed else dict(job, progress=progress),
+            }
+        self._finish_active_queue_item(keep_tab=True, failed=True, keep_selection=formats_refreshed)
+        self._render_download_queue()
+        self._update_download_button_state()
+
+    def _retry_download(self, url=None):
+        url = url or self.url_var.get().strip()
+        job = self.download_failures.get(url, {}).get('job')
+        if job:
+            if self.dependency_busy or self.dependency_blocked:
+                self._show_dependencies()
+                return
+            if self.url_var.get().strip() != url:
+                self._open_download_tab(url)
+            self._queue_or_launch_job(job)
+
+    def _queue_runs_unattended(self):
+        return bool(self.queued_downloads or self.shutdown_after_downloads_check.isChecked())
+
     def _resume_failed_download(self):
         if not self.download_retry_pending or self.download_thread is not None:
             return
@@ -3201,6 +3673,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         # request, including its exact destination, formats and clip boundaries.
         viewed_url = self.url_var.get().strip()
         self._launch_download_request(job, progress=self.download_progress_value)
+        if job['request'][2] == 'subtitles_retry':
+            return
         # Keep the tab the user was inspecting selected while the saved job
         # resumes in the transfer area.
         if viewed_url in self.pending_urls and viewed_url != self.url_var.get().strip():
@@ -3219,16 +3693,11 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
             self._update_download_button_state()
 
     def _show_updated_download_formats(self, catalog, diagnostic):
-        self.download_thread = None
-        self.download_progress.stop()
-        self.cancel_button.setEnabled(False)
         if diagnostic:
             self._append_download_detail(diagnostic)
         job = self.active_download_job
         if not catalog or not job:
-            self._hold_failed_download()
-            messagebox.showwarning(
-                APP_TITLE,
+            self._fail_active_download(
                 "Le format choisi est indisponible et la liste des flux n’a pas pu être actualisée. "
                 "Cliquez sur Reprendre pour réessayer.",
             )
@@ -3238,15 +3707,10 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         key = (url, self.access_var.get())
         self.analysis_cache[key] = (time.monotonic(), catalog)
         self.tab_analysis_data[key] = catalog
-        self._finish_active_queue_item(keep_tab=True, keep_selection=True)
+        self._fail_active_download("Formats actualisés · choisissez à nouveau vos flux.", formats_refreshed=True)
         self._show_queue_tab(url)
         self.status_var.set("Formats actualisés · choisissez à nouveau vos flux.")
         self._update_download_button_state()
-        messagebox.showinfo(
-            APP_TITLE,
-            "Le format choisi est indisponible. Les formats de cette vidéo ont été actualisés. "
-            "Choisissez les flux souhaités, puis relancez le téléchargement.",
-        )
 
     def _download_progress_labels(self):
         return progress_labels(self.active_download_data or self.analysis_data)
@@ -3261,15 +3725,16 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
     @staticmethod
     def _download_restarts_clip(job):
         request = job['request']
-        return request[6] is not None and request[2] != 'subtitles'
+        return request[6] is not None and request[2] not in ('subtitles', 'subtitles_retry')
 
     def _download_can_pause(self):
         return (self.download_thread is not None and self.active_download_job is not None
                 and not self.subtitle_retry_pending)
 
-    def _pause_download(self):
+    def _pause_download(self, *, keep_in_queue=False):
         log_event('ui.pause_requested', url=self._current_download_url())
-        if not self._download_can_pause() or self.download_pause_requested or self.cancel_requested:
+        if (not (self._download_can_pause() or (keep_in_queue and self.download_thread is not None))
+                or self.download_pause_requested or self.cancel_requested):
             return
         self.download_pause_requested = True
         self.pause_download_button.setEnabled(False)
@@ -3374,14 +3839,25 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         request = self.failed_subtitle_request
         if not request or self.download_thread is not None:
             return
-        if self._ask_subtitle_retry(
+        if self._retrying_completed_subtitles() or self._queue_runs_unattended():
+            self._finish_incomplete_subtitles()
+        elif self._ask_subtitle_retry(
                 self.failed_subtitle_error,
                 request[6] if len(request) > 6 else None,
                 self.failed_subtitle_completed,
                 self.failed_subtitle_missing):
             self._retry_failed_subtitles()
         else:
-            self._finish_active_queue_item(partial=bool(self.download_results))
+            self._finish_incomplete_subtitles()
+
+    def _retrying_completed_subtitles(self):
+        return self.active_download_job is not None and self.active_download_job['request'][2] == 'subtitles_retry'
+
+    def _finish_incomplete_subtitles(self):
+        if self.download_results or self._retrying_completed_subtitles():
+            self._finish_active_queue_item(partial=True)
+        else:
+            self._fail_active_download(self.failed_subtitle_error)
 
     def _retry_failed_subtitles(self):
         request = self.failed_subtitle_request
@@ -3397,13 +3873,14 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
         self.download_button.setEnabled(False)
         bind_text(self.cancel_button, 'setText', "Annuler")
         self.cancel_button.setEnabled(True)
-        self.download_thread = self.orchestrator.download(DownloadRequest(
+        self._start_download_worker(DownloadRequest(
             request[0], request[1], request[2], request[3], request[4],
-            request[5], request[6], self._session_requested()), validate=False)
+            request[5], request[6], self._session_requested()))
         self._render_download_queue()
 
     def _poll_events(self):
         self._poll_queue_analysis_events()
+        previews = set()
         try:
             while True:
                 event = self.orchestrator.next_event()
@@ -3411,8 +3888,9 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                 if kind.startswith(('dependency', 'dependencies', 'verification')):
                     log_event('ui.event', kind=kind)
 
-                if self.closing_transfer_tab_url and (
-                        kind in ('download_error', 'download_formats_changed')
+                if (self.cancel_requested or self.closing_transfer_tab_url) and (
+                        kind in ('download_error', 'download_formats_changed', 'download_done',
+                                 'subtitle_retry_done', 'subtitle_retry_failed')
                         or (kind == 'verification_required' and event[1] is None)):
                     kind = 'download_cancelled'
                 if (kind in ('download_done', 'download_cancelled', 'download_error',
@@ -3432,7 +3910,9 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                         if self._download_restarts_clip(self.active_download_job):
                             self.download_progress_value = 0.0
                         self._append_download_detail("Téléchargement mis en pause.")
-                        if self.priority_download_url:
+                        if self.active_download_job.get('paused'):
+                            self._park_paused_download()
+                        elif self.priority_download_url:
                             self._start_priority_download()
                         else:
                             self._hold_failed_download()
@@ -3475,13 +3955,16 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                     self._update_download_button_state()
                     continue
 
+                if kind in ('thumbnail', 'tab_preview_title'):
+                    self._preview_running.discard((kind, event[1]))
+
                 if kind == "thumbnail":
                     _, video_id, content = event
                     self.thumbnail_pending.discard(video_id)
                     if content:
                         self._remember_tab_preview(self.thumbnail_cache, video_id, content)
                         if self.list_view:
-                            self._render_download_queue()
+                            previews.add(video_id)
                         else:
                             self._render_video_tabs(self._video_tab_urls())
                             self._update_download_queue_thumbnail(video_id, content)
@@ -3491,7 +3974,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                     self._remember_tab_preview(self.tab_preview_titles, video_id, title)
                     if title:
                         if self.list_view:
-                            self._render_download_queue()
+                            previews.add(video_id)
                         else:
                             self._render_video_tabs(self._video_tab_urls())
 
@@ -3503,14 +3986,17 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                 elif kind == "verification_done":
                     _, token, credentials, resume = event
                     self._finish_verification_ui()
-                    if token == self.analysis_token:
+                    download = resume and resume != ("keyframes",)
+                    if download and not self.download_verification_pending:
+                        continue
+                    if token == self.analysis_token or (download and self.download_verification_pending):
                         self.verified_credentials = credentials
                         self.analysis_cache.clear()
                         self.verification_button.hide()
                         self.access_note_var.set("Contrôle terminé · reprise avec la session vérifiée…")
                         if resume == ("keyframes",):
                             self._request_keyframe_index()
-                        elif resume:
+                        elif download:
                             self._resume_verified_download(resume)
                         else:
                             self._start_analysis()
@@ -3518,16 +4004,37 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                 elif kind == "verification_failed":
                     _, token, error = event
                     self._finish_verification_ui()
-                    if token == self.analysis_token:
+                    if self.download_verification_pending:
+                        self.verification_resume = None
+                        self.verification_button.hide()
+                        self._fail_active_download(error)
+                    elif token == self.analysis_token:
                         self.access_note_var.set(error)
                         self.status_var.set("Vérification interrompue · vous pouvez la rouvrir.")
                         self.analysis_retry_button.show()
                         self.verification_button.show()
-                        if self.download_verification_pending:
-                            self._hold_failed_download()
 
                 elif kind == "verification_required":
                     _, token, error, request = event
+                    if request is not None:
+                        self.download_thread = None
+                        self.download_progress.stop()
+                        self.download_progress.configure(mode="determinate")
+                        self.cancel_button.setEnabled(False)
+                        if self._retrying_completed_subtitles():
+                            self.failed_subtitle_request = request
+                        if (self._retrying_completed_subtitles() or self._queue_runs_unattended()
+                                or self.verification_thread is not None
+                                or self.verified_credentials is not None or request[0] in self.verification_attempted):
+                            self._fail_active_download(error)
+                        else:
+                            self.download_verification_pending = True
+                            if self._ask_download_verification():
+                                self._open_verification(request)
+                                self._render_download_queue()
+                            else:
+                                self._fail_active_download(error)
+                        continue
                     if token is not None and token != self.analysis_token: continue
                     if (token is not None and self.active_analysis_key
                             and self.active_analysis_key[0] != self.url_var.get().strip()):
@@ -3535,13 +4042,6 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                         self.queue_analysis_errors[self.active_analysis_key[0]] = str(error)
                         self._render_download_queue()
                         continue
-                    already_verified = bool(
-                        request is not None
-                        and (
-                            self.verified_credentials is not None
-                            or request[0] in self.verification_attempted
-                        )
-                    )
                     self.analysis_diagnostics = diagnostic_log(error)
                     if token is not None and self._schedule_rate_limit_retry(error):
                         continue
@@ -3550,34 +4050,11 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                     self._set_analysis_indicator(False)
                     if token is not None:
                         self.analysis_retry_button.show()
-                    self.download_progress.stop()
-                    self.download_progress.configure(mode="determinate")
-                    self.cancel_button.setEnabled(False)
-                    self.download_thread = None
-                    if request is not None:
-                        self.download_verification_pending = True
-                    self.status_var.set(extraction_issue(error))
                     self.access_note_var.set("L’accès automatique n’a pas levé le refus YouTube. Détails dans Diagnostic.")
                     self._update_download_button_state()
-                    self.verification_resume = request
-                    if already_verified:
-                        self.progress_text_var.set("YouTube refuse encore le téléchargement après la vérification.")
-                        self.access_note_var.set(
-                            "CAPTCHA validé, mais la limitation YouTube persiste. La vérification ne sera pas relancée en boucle.")
-                        self.verification_button.hide()
-                        messagebox.showerror(
-                            APP_TITLE,
-                            "Le CAPTCHA a bien été validé, mais YouTube refuse encore ce téléchargement.\n\n"
-                            "La fenêtre de vérification ne sera pas rouverte automatiquement.\n\n"
-                            "Diagnostic réel :\n" + self.analysis_diagnostics[-1000:],
-                        )
-                        self._hold_failed_download()
-                        continue
-                    self.verification_button.show()
-                    if request is not None and self._ask_download_verification():
-                        self._open_verification(request)
-                    elif request is not None:
-                        self._hold_failed_download()
+                    if not self.download_verification_pending:
+                        self.verification_resume = None
+                        self.verification_button.show()
                     self._render_download_queue()
 
                 elif kind == "session_unavailable":
@@ -3646,8 +4123,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                         self.download_button.setEnabled(False)
                         self.queue_analysis_errors[self.url_var.get().strip()] = str(error)
                         self._render_download_queue()
-                        # Keep error concise, detailed error available via dialog.
-                        messagebox.showerror(APP_TITLE, readable_error(error))
+                        if not (self._transfer_busy() or self._queue_runs_unattended()):
+                            messagebox.showerror(APP_TITLE, readable_error(error))
 
                 elif kind == "keyframes_ready":
                     _, token, values, duration, *rest = event
@@ -3690,7 +4167,8 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                             "YouTube refuse l’index malgré trois essais · "
                             "vérification Google proposée.")
                         self._update_clip_index_controls()
-                        if self._ask_download_verification():
+                        if (not (self._transfer_busy() or self._queue_runs_unattended())
+                                and self._ask_download_verification()):
                             self._open_verification(("keyframes",))
 
                 elif kind == "keyframes_failed":
@@ -3705,10 +4183,11 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                             "Index distant indisponible · réessayez pour pouvoir "
                             "sélectionner une partie de la vidéo.")
                         self._update_clip_index_controls()
-                        messagebox.showwarning(
-                            APP_TITLE,
-                            "Le téléchargement de l’index a échoué après trois tentatives.\n\n"
-                            + readable_error(error))
+                        if not (self._transfer_busy() or self._queue_runs_unattended()):
+                            messagebox.showwarning(
+                                APP_TITLE,
+                                "Le téléchargement de l’index a échoué après trois tentatives.\n\n"
+                                + readable_error(error))
 
                 elif kind == "clip_snapped":
                     _, start, end = event
@@ -3755,6 +4234,7 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                     self._update_tab_download_progress()
                     if self.list_view:
                         self.download_table.refresh_progress()
+                        self.download_status_bar.refresh()
 
                 elif kind == "download_phase":
                     _, text = event
@@ -3766,6 +4246,10 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
 
                 elif kind == "download_wait":
                     _, elapsed, maximum, text = event
+                    self.list_transfer_speed = self.list_transfer_eta = None
+                    if self.list_view:
+                        self.download_table.refresh_progress()
+                        self.download_status_bar.refresh()
                     if elapsed >= 5 and (elapsed % 5 == 0 or elapsed >= maximum):
                         self.download_progress.setFormat("%p %")
                         self._append_download_detail(text)
@@ -3911,22 +4395,14 @@ class YoutubeDownloaderApp(WindowsEngineMixin, DownloaderWindow):
                     self._show_updated_download_formats(event[1], event[2])
 
                 elif kind == "download_error":
-                    self.download_progress.stop()
-                    self.download_progress.configure(mode="determinate")
-                    _, error = event
-                    self.progress_text_var.set("Erreur")
-                    self._append_download_detail(f"Échec : {error}")
-                    bind_text(self.cancel_button, 'setText', "Annuler")
-                    self.cancel_button.setEnabled(False)
-                    self.download_thread = None
-                    self._update_download_button_state()
-                    self._hold_failed_download()
-                    messagebox.showerror(APP_TITLE, readable_error(error)
-                        + "\n\nCliquez sur Reprendre le téléchargement pour réessayer dans le même dossier. La file d’attente est conservée.")
+                    self._fail_active_download(event[1])
 
         except queue.Empty:
             pass
 
+        if previews:
+            self.download_table.refresh_previews(previews)
+        self._start_preview_fetches()
         self._continue_tab_analyses()
         self.after(100, self._poll_events)
 
